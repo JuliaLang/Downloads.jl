@@ -2,11 +2,12 @@ mutable struct Multi
     lock   :: ReentrantLock
     handle :: Ptr{Cvoid}
     timer  :: Union{Nothing,Timer}
+    timeout :: Union{Nothing,Int}
     easies :: Vector{Easy}
     grace  :: UInt64
 
     function Multi(grace::Integer = typemax(UInt64))
-        multi = new(ReentrantLock(), C_NULL, nothing, Easy[], grace)
+        multi = new(ReentrantLock(), C_NULL, nothing, nothing, Easy[], grace)
         finalizer(done!, multi)
         @lock MULTIS_LOCK push!(filter!(m -> m.value isa Multi, MULTIS), WeakRef(multi))
         return multi
@@ -23,6 +24,7 @@ end
 
 function done!(multi::Multi)
     stoptimer!(multi)
+    multi.timeout = nothing
     handle = multi.handle
     handle == C_NULL && return
     # Starting from LibCURL v8.10 we have to keep the handle non-NULL before calling the
@@ -58,9 +60,10 @@ function add_handle(multi::Multi, easy::Easy)
             preserve_handle(multi)
         end
         push!(multi.easies, easy)
-        easy.lock = multi.lock
+        easy.multi = multi
         init!(multi)
         @check curl_multi_add_handle(multi.handle, easy.handle)
+        apply_timeout!(multi)
     end
 end
 
@@ -110,7 +113,9 @@ function remove_handle(multi::Multi, easy::Easy)
     lock(multi.lock) do
         @check curl_multi_remove_handle(multi.handle, easy.handle)
         deleteat!(multi.easies, findlast(==(easy), multi.easies)::Int)
-        isempty(multi.easies) || return
+        isempty(multi.easies) || return apply_timeout!(multi)
+        # with no transfers left, the next add will request a fresh timeout
+        multi.timeout = nothing
         stoptimer!(multi)
         if multi.grace <= 0
             done!(multi)
@@ -174,9 +179,30 @@ end
 
 # curl callbacks
 
-function do_multi(multi::Multi)
-    @check curl_multi_socket_action(multi.handle, CURL_SOCKET_TIMEOUT, 0)
+# Hold multi.lock across the socket action and its timer and completion handling.
+function do_multi(multi::Multi, sock = CURL_SOCKET_TIMEOUT, flags = 0)
+    @check curl_multi_socket_action(multi.handle, sock, flags)
+    apply_timeout!(multi)
     check_multi_info(multi)
+end
+
+# Closing a Timer can yield, so timer_callback only records the request and this applies
+# it under multi.lock after the libcurl call returns (add, remove, socket action, unpause).
+# Even a failed call can deliver a timer request that libcurl will suppress as a duplicate.
+function apply_timeout!(multi::Multi)
+    timeout = multi.timeout
+    timeout === nothing && return
+    multi.timeout = nothing
+    stoptimer!(multi)
+    timeout >= 0 || return
+    multi.timer = start_timer(timeout/1000) do timer
+        lock(multi.lock) do
+            multi.timer === timer || return
+            multi.timer = nothing
+            do_multi(multi)
+        end
+    end
+    return
 end
 
 function timer_callback(
@@ -184,27 +210,10 @@ function timer_callback(
     timeout_ms :: Clong,
     multi_p    :: Ptr{Cvoid},
 )::Cint
-    try
-        multi = unsafe_pointer_to_objref(multi_p)::Multi
-        @assert multi_h == multi.handle
-        stoptimer!(multi)
-        if timeout_ms >= 0
-            multi.timer = start_timer(timeout_ms/1000) do timer
-                lock(multi.lock) do
-                    multi.timer === timer || return
-                    multi.timer = nothing
-                    do_multi(multi)
-                end
-            end
-        elseif timeout_ms != -1
-            @async @error("timer_callback: invalid timeout value", timeout_ms, maxlog=1_000)
-            return -1
-        end
-        return 0
-    catch err
-        @async @error("timer_callback: unexpected error", err=err, maxlog=1_000)
-        return -1
-    end
+    # keep timer operations in the caller; returning -1 here disables the multi
+    multi = unsafe_pointer_to_objref(multi_p)::Multi
+    multi.timeout = timeout_ms
+    return 0
 end
 
 function socket_callback(
@@ -222,38 +231,62 @@ function socket_callback(
         multi = unsafe_pointer_to_objref(multi_p)::Multi
         if watcher_p != C_NULL
             old_watcher = unsafe_pointer_to_objref(watcher_p)::FDWatcher
-            @check curl_multi_assign(multi.handle, sock, C_NULL)
+            # libcurl forgets a removed socket by itself, and multi.handle is already
+            # C_NULL if this comes from curl_multi_cleanup in done!'s pre-8.11 branch
+            action == CURL_POLL_REMOVE ||
+                @check curl_multi_assign(multi.handle, sock, C_NULL)
             unpreserve_handle(old_watcher)
         end
         if action in (CURL_POLL_IN, CURL_POLL_OUT, CURL_POLL_INOUT)
             readable = action in (CURL_POLL_IN,  CURL_POLL_INOUT)
             writable = action in (CURL_POLL_OUT, CURL_POLL_INOUT)
-            watcher = FDWatcher(OS_HANDLE(sock), readable, writable)
-            preserve_handle(watcher)
-            watcher_p = pointer_from_objref(watcher)
-            @check curl_multi_assign(multi.handle, sock, watcher_p)
-            task = @async while watcher.readable || watcher.writable # isopen(watcher)
-                events = try
-                    wait(watcher)
-                catch err
-                    err isa EOFError && return
-                    err isa Base.IOError || rethrow()
-                    FileWatching.FDEvent()
-                end
-                flags = CURL_CSELECT_IN  * isreadable(events) +
-                        CURL_CSELECT_OUT * iswritable(events) +
-                        CURL_CSELECT_ERR * (events.disconnect || events.timedout)
-                lock(multi.lock) do
-                    watcher.readable || watcher.writable || return # !isopen
-                    @check curl_multi_socket_action(multi.handle, sock, flags)
-                    check_multi_info(multi)
+            watcher = try
+                FDWatcher(OS_HANDLE(sock), readable, writable)
+            catch err
+                # e.g. EBADF if the socket is already closed (#253)
+                @async @error("socket_callback: cannot watch socket", sock, err=err, maxlog=1_000)
+                nothing
+            end
+            watching = false
+            if watcher !== nothing
+                preserve_handle(watcher)
+                watcher_p = pointer_from_objref(watcher)
+                if !iszero(@check curl_multi_assign(multi.handle, sock, watcher_p))
+                    # curl will never pass this watcher back, so close it now (#313)
+                    unpreserve_handle(watcher)
+                    close(watcher)
+                else
+                    watching = true
+                    task = @async while watcher.readable || watcher.writable # isopen(watcher)
+                        events = try
+                            wait(watcher)
+                        catch err
+                            err isa EOFError && return
+                            err isa Base.IOError || rethrow()
+                            FileWatching.FDEvent()
+                        end
+                        flags = CURL_CSELECT_IN  * isreadable(events) +
+                                CURL_CSELECT_OUT * iswritable(events) +
+                                CURL_CSELECT_ERR * (events.disconnect || events.timedout)
+                        lock(multi.lock) do
+                            watcher.readable || watcher.writable || return # !isopen
+                            do_multi(multi, sock, flags)
+                        end
+                    end
+                    @isdefined(errormonitor) && errormonitor(task)
+                    track_task(task)
                 end
             end
-            @isdefined(errormonitor) && errormonitor(task)
-            track_task(task)
-        else
-            lock(multi.lock) do
-                check_multi_info(multi)
+            if !watching
+                # Returning -1 would disable the whole multi. Let libcurl check the socket
+                # after the callback returns. Its number may have been reused by then, and
+                # a bare CURL_CSELECT_ERR fails the transfer on libcurl 8.7.1.
+                task = @async lock(multi.lock) do
+                    multi.handle == C_NULL && return
+                    do_multi(multi, sock, 0)
+                end
+                @isdefined(errormonitor) && errormonitor(task)
+                track_task(task)
             end
         end
         @isdefined(old_watcher) && close(old_watcher)

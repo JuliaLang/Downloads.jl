@@ -11,7 +11,7 @@ mutable struct Easy
     errbuf   :: Vector{UInt8}
     debug    :: Union{Function,Nothing}
     consem   :: Bool
-    lock     :: ReentrantLock # lock of the Multi this handle was added to
+    multi    :: Any # the Multi this handle was added to (Multi is defined below)
     finished :: Bool
 end
 
@@ -31,7 +31,7 @@ function Easy()
         zeros(UInt8, CURL_ERROR_SIZE),
         nothing,
         false,
-        ReentrantLock(),
+        nothing,
         false,
     )
     finalizer(done!, easy)
@@ -46,6 +46,7 @@ function done!(easy::Easy)
     curl_easy_cleanup(easy.handle)
     curl_slist_free_all(easy.req_hdrs)
     easy.handle = C_NULL
+    easy.multi = nothing # don't keep the multi alive through a retained Easy
     return
 end
 
@@ -347,9 +348,14 @@ function prereq_callback(
     conn_remote_port :: Cint,
     conn_local_port  :: Cint,
 )::Cint
-    easy = unsafe_pointer_to_objref(easy_p)::Easy
-    connect_semaphore_release(easy)
-    return 0
+    try
+        easy = unsafe_pointer_to_objref(easy_p)::Easy
+        connect_semaphore_release(easy)
+        return 0 # CURL_PREREQFUNC_OK
+    catch err
+        @async @error("prereq_callback: unexpected error", err=err, maxlog=1_000)
+        return 1 # CURL_PREREQFUNC_ABORT
+    end
 end
 
 function header_callback(
@@ -387,18 +393,20 @@ end
 
 # feed data to read_callback
 function upload_data(easy::Easy, input::IO)
+    multi = easy.multi::Multi
     while true
         data = eof(input) ? nothing : readavailable(input)
         # Unpausing can run the multi's timer and socket callbacks. Resetting and
         # publishing under the same lock as read_callback rules out stale wakeups.
-        @lock easy.lock begin
+        @lock multi.lock begin
             easy.input === nothing && return
             reset(easy.ready)
             easy.input = data
             curl_easy_pause(easy.handle, Curl.CURLPAUSE_CONT)
+            apply_timeout!(multi)
         end
         wait(easy.ready)
-        (@lock easy.lock easy.input === nothing) && return
+        (@lock multi.lock easy.input === nothing) && return
     end
 end
 
