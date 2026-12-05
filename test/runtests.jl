@@ -930,6 +930,32 @@ end
         end
     end
 
+    @testset "request from a libcurl callback" begin
+        # libcurl refuses to add a handle from inside one of its callbacks
+        dl = Downloader()
+        for throw in (false, true)
+            nested = Ref{Any}(nothing)
+            debug = (type, message) -> if nested[] === nothing
+                nested[] = try
+                    :returned => request("$server/get"; output=IOBuffer(), downloader=dl, throw)
+                catch err
+                    :thrown => err
+                end
+            end
+            outer = Base.CoreLogging.with_logger(Test.TestLogger()) do
+                @async request("$server/get"; output=IOBuffer(), downloader=dl, debug)
+            end
+            @test timedwait(() -> istaskdone(outer), 30) == :ok
+            istaskdone(outer) || continue
+            @test fetch(outer).status == 200
+            how, err = nested[]
+            @test how == (throw ? :thrown : :returned)
+            @test err isa RequestError && err.code == Curl.CURLE_RECURSIVE_API_CALL
+        end
+        @test isempty(dl.multi.easies)
+        @test timedwait(() -> Curl.CONNECT_SEMAPHORE.curr_cnt == 0, 10) == :ok
+    end
+
     @testset "handle bookkeeping" begin
         logger = Test.TestLogger()
         Base.CoreLogging.with_logger(logger) do
@@ -941,6 +967,17 @@ end
             lock(() -> Curl.init!(other), other.lock)
             @test Curl.remove_handle(other, easy) == Curl.CURLM_BAD_EASY_HANDLE
             @test easy.attached && easy in multi.easies && !easy.consem
+            # adding an attached easy elsewhere leaves it and its request alone
+            @test Curl.add_handle(other, easy) == Curl.CURLM_ADDED_ALREADY
+            @test easy.multi === multi && !easy.finished && isempty(other.easies)
+            # a failed add ends the request and gives the permit back
+            failed = Curl.Easy()
+            handle, failed.handle = failed.handle, C_NULL
+            @test Curl.add_handle(other, failed) == Curl.CURLM_BAD_EASY_HANDLE
+            @test failed.finished && failed.code == Curl.CURLE_FAILED_INIT && !failed.consem
+            @test isempty(other.easies)
+            failed.handle = handle
+            Curl.done!(failed)
             Curl.done!(easy)
             @test easy.handle != C_NULL
             @test Curl.remove_handle(multi, easy) == Curl.CURLM_OK
