@@ -179,7 +179,9 @@ function remove_handle(multi::Multi, easy::Easy)
                     lock(multi.lock) do
                         multi.timer === timer || return
                         multi.timer = nothing
-                        done!(multi)
+                        # an add replaces this timer with the timeout libcurl requests;
+                        # should that request be missing, drive the new transfers
+                        isempty(multi.easies) ? done!(multi) : do_multi(multi)
                     end
                 end
             end
