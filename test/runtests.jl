@@ -614,6 +614,21 @@ end
         end
     end
 
+    @testset "threaded uploads" begin
+        script = joinpath(@__DIR__, "threaded_uploads.jl")
+        cmd = `$(Base.julia_cmd()) --threads=4 --project=$(Base.active_project()) $script`
+        output = Pipe()
+        proc = run(pipeline(cmd, stdout=output, stderr=output), wait=false)
+        close(output.in)
+        log = @async read(output, String)
+        # a regression typically hangs the downloader; fail instead of stalling CI
+        exited = timedwait(() -> process_exited(proc), 120) === :ok
+        exited || kill(proc, Base.SIGKILL)
+        @test exited
+        @test success(proc)
+        @test first(fetch(log), 1000) == "ok\n"
+    end
+
     @testset "request API" begin
         @testset "basic request usage" begin
             for status in [200, 400, 404]

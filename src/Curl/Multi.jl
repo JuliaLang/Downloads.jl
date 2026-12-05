@@ -58,6 +58,7 @@ function add_handle(multi::Multi, easy::Easy)
             preserve_handle(multi)
         end
         push!(multi.easies, easy)
+        easy.lock = multi.lock
         init!(multi)
         @check curl_multi_add_handle(multi.handle, easy.handle)
     end
