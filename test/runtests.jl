@@ -581,6 +581,39 @@ end
         end
     end
 
+    @testset "upload handoff" begin
+        # libcurl can ask for data before the upload task has any to give, and
+        # that request must not count as consuming the first piece of input
+        input = Base.BufferStream()
+        writer = @async begin
+            sleep(1)
+            write(input, "Hello, world!")
+            close(input)
+        end
+        resp, json = request_json("$server/put"; input, method="PUT")
+        wait(writer)
+        @test json["data"] == "Hello, world!"
+
+        # the same, deterministically, by calling the read callback by hand
+        Curl.with_handle(Curl.Easy()) do easy
+            buf = zeros(UInt8, 16)
+            read_callback() = GC.@preserve buf easy Curl.read_callback(
+                Ptr{Cchar}(pointer(buf)), Csize_t(1), Csize_t(length(buf)),
+                pointer_from_objref(easy))
+            @test read_callback() == Curl.CURL_READFUNC_PAUSE
+            upload = @async upload_data(easy, IOBuffer("abc"))
+            timedwait(() -> easy.input !== Curl.EMPTY_BYTE_VECTOR, 5)
+            @test easy.input == codeunits("abc")
+            @test read_callback() == 3
+            @test String(buf[1:3]) == "abc"
+            @test read_callback() == Curl.CURL_READFUNC_PAUSE
+            timedwait(() -> easy.input === nothing, 5)
+            @test read_callback() == 0
+            @test timedwait(() -> istaskdone(upload), 5) === :ok
+            istaskdone(upload) && wait(upload)
+        end
+    end
+
     @testset "request API" begin
         @testset "basic request usage" begin
             for status in [200, 400, 404]
