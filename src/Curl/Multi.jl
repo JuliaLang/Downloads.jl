@@ -212,6 +212,7 @@ request_code(code::CURLMcode) =
 # again. End every request on it and close it; the next add_handle creates a new one.
 # Caller holds multi.lock and is not inside a libcurl callback.
 function fail_multi!(multi::Multi, code::CURLMcode)
+    Base.assert_havelock(multi.lock)
     easies = copy(multi.easies)
     # detach first, so that callbacks libcurl makes while removing them don't find their
     # requests already finished
@@ -225,6 +226,7 @@ end
 # CURLM_RECURSIVE_API_CALL, which comes from inside a callback): fail the multi if libcurl
 # gave up on it, else apply the requested timeout.
 function settle!(multi::Multi, code::CURLMcode)
+    Base.assert_havelock(multi.lock)
     if code == CURLM_ABORTED_BY_CALLBACK || multi.dead
         fail_multi!(multi, CURLM_ABORTED_BY_CALLBACK)
     else
@@ -269,6 +271,7 @@ end
 
 # Hold multi.lock across the socket action and its timer and completion handling.
 function do_multi(multi::Multi, sock = CURL_SOCKET_TIMEOUT, flags = 0)
+    Base.assert_havelock(multi.lock)
     multi.handle == C_NULL && return # a stale timer or watcher of a closed multi
     code = @check curl_multi_socket_action(multi.handle, sock, flags)
     failed = code != CURLM_OK || multi.dead
@@ -283,6 +286,7 @@ end
 # it under multi.lock after the libcurl call returns (add, remove, socket action, unpause).
 # Even a failed call can deliver a timer request that libcurl will suppress as a duplicate.
 function apply_timeout!(multi::Multi)
+    Base.assert_havelock(multi.lock)
     timeout = multi.timeout
     timeout === nothing && return
     multi.timeout = nothing

@@ -166,7 +166,11 @@ end
 function with_handle(f, handle::Union{Multi, Easy})
     try f(handle)
     finally
-        Curl.done!(handle)
+        if handle isa Multi
+            @lock handle.lock Curl.done!(handle)
+        else
+            Curl.done!(handle)
+        end
     end
 end
 
