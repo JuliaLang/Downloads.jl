@@ -264,10 +264,6 @@ function socket_callback(
                 @isdefined(errormonitor) && errormonitor(task)
                 track_task(task)
             end
-        else
-            lock(multi.lock) do
-                check_multi_info(multi)
-            end
         end
         @isdefined(old_watcher) && close(old_watcher)
         return 0
