@@ -662,6 +662,36 @@ end
             timedwait(()->istaskdone(download_task), 5.0)
             @test istaskdone(download_task)
             @test download_task.result isa RequestError
+
+            # uploads to a server that doesn't read: the upload task waits for
+            # input, or for libcurl to take the data it has
+            listener = listen(Sockets.localhost, 0)
+            port = getsockname(listener)[2]
+            clients = TCPSocket[]
+            @async try
+                while true
+                    push!(clients, accept(listener))
+                end
+            catch
+            end
+            try
+                for body in (UInt8[], zeros(UInt8, 32 * 1024^2))
+                    input = Base.BufferStream()
+                    write(input, body)
+                    interrupt = Base.Event()
+                    nclients = length(clients)
+                    request_task = @async request("http://127.0.0.1:$port";
+                        method="PUT", input, interrupt, throw=false)
+                    @test timedwait(() -> length(clients) > nclients, 10) === :ok
+                    @test !istaskdone(request_task)
+                    notify(interrupt)
+                    @test timedwait(() -> istaskdone(request_task), 10) === :ok
+                    istaskdone(request_task) && @test fetch(request_task) isa RequestError
+                end
+            finally
+                close(listener)
+                foreach(close, clients)
+            end
         end
 
         @testset "progress" begin
