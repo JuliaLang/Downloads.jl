@@ -12,6 +12,7 @@ mutable struct Easy
     debug    :: Union{Function,Nothing}
     consem   :: Bool
     lock     :: ReentrantLock # lock of the Multi this handle was added to
+    finished :: Bool
 end
 
 const EMPTY_BYTE_VECTOR = UInt8[]
@@ -31,6 +32,7 @@ function Easy()
         nothing,
         false,
         ReentrantLock(),
+        false,
     )
     finalizer(done!, easy)
     add_callbacks(easy)
@@ -366,6 +368,21 @@ function header_callback(
         @async @error("header_callback: unexpected error", err=err, maxlog=1_000)
         return typemax(Csize_t)
     end
+end
+
+# End the request: record `code` if given, close the output and progress
+# channels and wake upload_data if it waits on `ready`. Only the first call has
+# an effect. Called with the multi's lock held; makes no libcurl calls, so it
+# can run inside a libcurl callback.
+function finish!(easy::Easy, code::Union{CURLcode,Nothing} = nothing)
+    easy.finished && return
+    easy.finished = true
+    code === nothing || (easy.code = code)
+    easy.input = nothing
+    close(easy.output)
+    close(easy.progress)
+    notify(easy.ready)
+    return
 end
 
 # feed data to read_callback

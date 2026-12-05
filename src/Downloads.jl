@@ -461,27 +461,18 @@ function perform_request!(
 
     # do the request
     add_handle(downloader.multi, easy)
-    interrupted = Threads.Atomic{Bool}(false)
-    if interrupt !== nothing
-        interrupt_task = @async begin
-            # wait for the interrupt event
+    interrupt_task = if interrupt !== nothing
+        @async begin
             wait(interrupt)
-            # cancel the request
-            @lock downloader.multi.lock begin
-                remove_handle(downloader.multi, easy)
-                # libcurl won't ask for more data, so tell upload_data to stop
-                easy.input = nothing
+            try
+                Curl.cancel!(downloader.multi, easy)
+            finally
+                # wakes upload_data if it is blocked reading the input
+                close(input)
             end
-            close(easy.output)
-            close(easy.progress)
-            Threads.atomic_xchg!(interrupted, true)
-            close(input)
-            notify(easy.ready)
         end
-    else
-        interrupt_task = nothing
     end
-    try # ensure handle is removed
+    try
         @sync begin
             @async for buf in easy.output
                 write(output, buf)
@@ -496,13 +487,14 @@ function perform_request!(
             end
         end
     finally
-        if !(interrupted[])
+        # detaches the handle after completion, or ends the request if a task
+        # above failed first
+        try
+            Curl.cancel!(downloader.multi, easy)
+        finally
             if interrupt_task !== nothing
-                # trigger interrupt
                 notify(interrupt)
                 wait(interrupt_task)
-            else
-                remove_handle(downloader.multi, easy)
             end
         end
     end

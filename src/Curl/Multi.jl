@@ -128,6 +128,18 @@ function remove_handle(multi::Multi, easy::Easy)
     connect_semaphore_release(easy)
 end
 
+# Detach the handle if it is still attached and end its request, in one critical
+# section so that no callback for it runs in between. Safe to call again.
+function cancel!(multi::Multi, easy::Easy)
+    lock(multi.lock) do
+        try
+            easy in multi.easies && remove_handle(multi, easy)
+        finally
+            finish!(easy)
+        end
+    end
+end
+
 # multi-socket options
 
 function set_defaults(multi::Multi)
@@ -153,11 +165,7 @@ function check_multi_info(multi::Multi)
             @check curl_easy_getinfo(easy_handle, CURLINFO_PRIVATE, easy_p_ref)
             easy = unsafe_pointer_to_objref(easy_p_ref[])::Easy
             @assert easy_handle == easy.handle
-            easy.code = message.code
-            close(easy.progress)
-            close(easy.output)
-            easy.input = nothing
-            notify(easy.ready)
+            finish!(easy, message.code)
         else
             @async @error("curl_multi_info_read: unknown message", message, maxlog=1_000)
         end
