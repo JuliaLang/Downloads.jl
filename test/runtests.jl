@@ -596,6 +596,7 @@ end
 
         # the same, deterministically, by calling the read callback by hand
         Curl.with_handle(Curl.Easy()) do easy
+            easy.multi = Curl.Multi() # upload_data takes the lock of the easy's multi
             buf = zeros(UInt8, 16)
             read_callback() = GC.@preserve buf easy Curl.read_callback(
                 Ptr{Cchar}(pointer(buf)), Csize_t(1), Csize_t(length(buf)),
@@ -868,6 +869,8 @@ end
         dl = Downloader(grace=1)
         Downloads.download("$server/drip"; downloader=dl)
         Downloads.download("$server/drip"; downloader=dl)
+        @test timedwait(() -> dl.multi.handle == C_NULL, 10) == :ok
+        @test request("$server/get"; output=IOBuffer(), downloader=dl).status == 200
     end
 
     @testset "exit waits for multi lock" begin
