@@ -5,9 +5,10 @@ mutable struct Multi
     timeout :: Union{Nothing,Int}
     easies :: Vector{Easy}
     grace  :: UInt64
+    dead   :: Bool # a callback returned -1, so libcurl gave up on this multi
 
     function Multi(grace::Integer = typemax(UInt64))
-        multi = new(ReentrantLock(), C_NULL, nothing, nothing, Easy[], grace)
+        multi = new(ReentrantLock(), C_NULL, nothing, nothing, Easy[], grace, false)
         finalizer(done!, multi)
         @lock MULTIS_LOCK push!(filter!(m -> m.value isa Multi, MULTIS), WeakRef(multi))
         return multi
@@ -31,6 +32,11 @@ function done!(multi::Multi)
         for easy in copy(multi.easies)
             code = @check curl_multi_remove_handle(handle, easy.handle)
             recursive |= code == CURLM_RECURSIVE_API_CALL
+            if code != CURLM_OK && code != CURLM_RECURSIVE_API_CALL
+                # libcurl 8.22 can fail after detaching the easy (on a dead multi), in
+                # which case removing it again succeeds
+                code = curl_multi_remove_handle(handle, easy.handle)
+            end
             code == CURLM_OK || continue
             easy.attached = false
             connect_semaphore_release(easy)
@@ -59,6 +65,7 @@ function done!(multi::Multi)
         curl_multi_cleanup(handle)
         multi.handle = C_NULL
     end
+    multi.dead = false
     nothing
 end
 
@@ -89,14 +96,11 @@ function add_handle(multi::Multi, easy::Easy)
             push!(multi.easies, easy)
             easy.attached = true
         end
-        # a recursive call did nothing; whoever made the outer call applies the timeout
-        code == CURLM_RECURSIVE_API_CALL || apply_timeout!(multi)
+        # a recursive call did nothing; whoever made the outer call settles the multi
+        code == CURLM_RECURSIVE_API_CALL || settle!(multi, code)
         if code != CURLM_OK
             connect_semaphore_release(easy)
-            finish!(easy,
-                code == CURLM_RECURSIVE_API_CALL  ? CURLE_RECURSIVE_API_CALL :
-                code == CURLM_ABORTED_BY_CALLBACK ? CURLE_ABORTED_BY_CALLBACK :
-                                                    CURLE_FAILED_INIT)
+            finish!(easy, request_code(code))
         end
         return code
     end
@@ -154,30 +158,32 @@ function remove_handle(multi::Multi, easy::Easy)
         code = @check curl_multi_remove_handle(multi.handle, easy.handle)
         connect_semaphore_release(easy)
         if code != CURLM_OK
-            code == CURLM_RECURSIVE_API_CALL || apply_timeout!(multi)
+            code == CURLM_RECURSIVE_API_CALL || settle!(multi, code)
             return code
         end
         easy.attached = false
         deleteat!(multi.easies, findlast(==(easy), multi.easies)::Int)
-        if !isempty(multi.easies)
+        isempty(multi.easies) && unpreserve_handle(multi)
+        if multi.dead
+            fail_multi!(multi, CURLM_ABORTED_BY_CALLBACK)
+        elseif !isempty(multi.easies)
             apply_timeout!(multi)
-            return code
-        end
-        # with no transfers left, the next add will request a fresh timeout
-        multi.timeout = nothing
-        stoptimer!(multi)
-        if multi.grace <= 0
-            done!(multi)
-        elseif 0 < multi.grace < typemax(multi.grace)
-            multi.timer = start_timer(multi.grace/1000) do timer
-                lock(multi.lock) do
-                    multi.timer === timer || return
-                    multi.timer = nothing
-                    done!(multi)
+        else
+            # with no transfers left, the next add will request a fresh timeout
+            multi.timeout = nothing
+            stoptimer!(multi)
+            if multi.grace <= 0
+                done!(multi)
+            elseif 0 < multi.grace < typemax(multi.grace)
+                multi.timer = start_timer(multi.grace/1000) do timer
+                    lock(multi.lock) do
+                        multi.timer === timer || return
+                        multi.timer = nothing
+                        done!(multi)
+                    end
                 end
             end
         end
-        unpreserve_handle(multi)
         return code
     end
 end
@@ -193,6 +199,39 @@ function cancel!(multi::Multi, easy::Easy)
             finish!(easy)
         end
     end
+end
+
+# CURLcode for a request that fails because of a CURLMcode
+request_code(code::CURLMcode) =
+    code == CURLM_RECURSIVE_API_CALL  ? CURLE_RECURSIVE_API_CALL  :
+    code == CURLM_ABORTED_BY_CALLBACK ? CURLE_ABORTED_BY_CALLBACK :
+    code == CURLM_OUT_OF_MEMORY       ? CURLE_OUT_OF_MEMORY       :
+                                        CURLE_FAILED_INIT
+
+# libcurl gave up on the multi: after a failed socket action "the state of all transfers
+# is uncertain", and after a callback returned -1 the timer callback is never called
+# again. End every request on it and close it; the next add_handle creates a new one.
+# Caller holds multi.lock and is not inside a libcurl callback.
+function fail_multi!(multi::Multi, code::CURLMcode)
+    easies = copy(multi.easies)
+    # detach first, so that callbacks libcurl makes while removing them don't find their
+    # requests already finished
+    done!(multi)
+    for easy in easies
+        finish!(easy, request_code(code))
+    end
+end
+
+# Call with multi.lock held after add, remove or unpause (but not after
+# CURLM_RECURSIVE_API_CALL, which comes from inside a callback): fail the multi if libcurl
+# gave up on it, else apply the requested timeout.
+function settle!(multi::Multi, code::CURLMcode)
+    if code == CURLM_ABORTED_BY_CALLBACK || multi.dead
+        fail_multi!(multi, CURLM_ABORTED_BY_CALLBACK)
+    else
+        apply_timeout!(multi)
+    end
+    return
 end
 
 # multi-socket options
@@ -231,9 +270,14 @@ end
 
 # Hold multi.lock across the socket action and its timer and completion handling.
 function do_multi(multi::Multi, sock = CURL_SOCKET_TIMEOUT, flags = 0)
-    @check curl_multi_socket_action(multi.handle, sock, flags)
-    apply_timeout!(multi)
+    multi.handle == C_NULL && return # a stale timer or watcher of a closed multi
+    code = @check curl_multi_socket_action(multi.handle, sock, flags)
+    failed = code != CURLM_OK || multi.dead
+    failed || apply_timeout!(multi)
+    # read the results first, so that transfers that completed keep them
     check_multi_info(multi)
+    failed && fail_multi!(multi, code == CURLM_OK ? CURLM_ABORTED_BY_CALLBACK : code)
+    return
 end
 
 # Closing a Timer can yield, so timer_callback only records the request and this applies
@@ -273,12 +317,14 @@ function socket_callback(
     multi_p   :: Ptr{Cvoid},
     watcher_p :: Ptr{Cvoid},
 )::Cint
+    multi_ref = unsafe_pointer_to_objref(multi_p)
     try
+        multi = multi_ref::Multi
         if action ∉ (CURL_POLL_IN, CURL_POLL_OUT, CURL_POLL_INOUT, CURL_POLL_REMOVE)
             @async @error("socket_callback: unexpected action", action, maxlog=1_000)
+            multi.dead = true # libcurl doesn't always report the -1 to its caller
             return -1
         end
-        multi = unsafe_pointer_to_objref(multi_p)::Multi
         if watcher_p != C_NULL
             old_watcher = unsafe_pointer_to_objref(watcher_p)::FDWatcher
             # libcurl forgets a removed socket by itself, and multi.handle is already
@@ -343,6 +389,7 @@ function socket_callback(
         return 0
     catch err
         @async @error("socket_callback: unexpected error", err=err, maxlog=1_000)
+        multi_ref isa Multi && (multi_ref.dead = true)
         return -1
     end
 end
