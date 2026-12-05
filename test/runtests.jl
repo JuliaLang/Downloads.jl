@@ -792,6 +792,104 @@ end
             @test !isopen(easy[].progress)
         end
 
+        @testset "failing task during upload" begin
+            # an incomplete chunked reply, sent while the upload waits for input,
+            # keeps the transfer going
+            chunk = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n"
+            input = EndlessInput("abc")
+            with_upload_server(chunk, ready = () -> input.reading > 0) do url
+                # when one of the request's tasks fails, the request ends and
+                # stops reading its input
+                output = IOBuffer()
+                close(output)
+                err = within() do
+                    try
+                        request(url; method="PUT", input, output)
+                    catch err
+                        err
+                    end
+                end
+                @test err isa TaskFailedException
+                @test input_left_alone(input)
+
+                input = EndlessInput("abc")
+                failure = ErrorException("progress callback failed")
+                err = within() do
+                    try
+                        # fail while the upload task waits for more input
+                        progress = (_...) -> input.reading == 0 || throw(failure)
+                        request(url; method="PUT", input, output=IOBuffer(), progress)
+                    catch err
+                        err
+                    end
+                end
+                @test err isa TaskFailedException
+                @test err.task.exception === failure
+                @test input_left_alone(input)
+
+                # the request waits for a write in progress
+                input = EndlessInput("abc")
+                output = BlockingOutput()
+                thrown = Ref(false)
+                progress = function (_...)
+                    output.writing || return
+                    thrown[] = true
+                    throw(failure)
+                end
+                task = @async try
+                    request(url; method="PUT", input, output, progress, throw=false)
+                catch err
+                    err
+                end
+                @test timedwait(() -> thrown[], 20) === :ok
+                @test timedwait(() -> istaskdone(task), 1) === :timed_out
+                notify(output.release)
+                err = within(() -> fetch(task))
+                @test err isa TaskFailedException
+                @test err.task.exception === failure
+                @test input_left_alone(input)
+            end
+        end
+
+        @testset "reply before end of upload" begin
+            # libcurl 8.7.1 only ends a transfer with a paused upload on an early
+            # reply if the connection is not kept alive
+            reply = "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            input = EndlessInput("abc")
+            with_upload_server(reply, ready = () -> input.reading > 0) do url
+                response = within() do
+                    request(url; method="PUT", input, throw=false)
+                end
+                @test response isa Downloads.Response
+                @test response.status == 413
+                @test input_left_alone(input)
+            end
+        end
+
+        @testset "multi failure during upload" begin
+            # the multi fails while the upload waits for input that never ends
+            input = EndlessInput("abc")
+            with_upload_server("", ready = () -> false) do url
+                dl = Downloader()
+                task = @async request(url; method="PUT", input, downloader=dl, throw=false)
+                @test timedwait(() -> input.reading > 0, 10) === :ok
+                lock(dl.multi.lock) do
+                    Curl.setopt(dl.multi, Curl.CURLMOPT_SOCKETFUNCTION, @cfunction(
+                        failing_multi_socket_callback, Cint,
+                        (Ptr{Cvoid}, Curl.curl_socket_t, Cint, Ptr{Cvoid}, Ptr{Cvoid})))
+                end
+                Base.CoreLogging.with_logger(Test.TestLogger()) do
+                    # another transfer's socket reaches the failing callback
+                    other = @async request(url; downloader=dl, throw=false)
+                    response = within(() -> fetch(task))
+                    @test response isa RequestError
+                    @test response.code == Curl.CURLE_ABORTED_BY_CALLBACK
+                    @test within(() -> fetch(other)) isa RequestError
+                end
+                @test input_left_alone(input)
+            end
+        end
+
         @testset "progress" begin
             url = "$server/drip"
             progress = []

@@ -13,7 +13,6 @@ for file downloading:
 """
 module Downloads
 
-using Base.Experimental: @sync
 using NetworkOptions
 using ArgTools
 
@@ -462,43 +461,74 @@ function perform_request!(
     # do the request
     add_handle(downloader.multi, easy) == Curl.CURLM_OK ||
         return set_response!(response, easy, url, throw)
+    interrupted = Ref(false)
+    closed = Ref(false)
     interrupt_task = if interrupt !== nothing
         @async begin
             wait(interrupt)
+            interrupted[] = true
             try
                 Curl.cancel!(downloader.multi, easy)
             finally
                 # wakes upload_data if it is blocked reading the input
                 close(input)
+                closed[] = true
             end
         end
     end
-    try
-        @sync begin
-            @async for buf in easy.output
-                write(output, buf)
-            end
-            if progress !== nothing
-                @async for prog in easy.progress
-                    progress(prog...)
-                end
-            end
-            if have_input
-                @async upload_data(easy, input)
+    # A failing task cancels the request, which closes the channels and wakes
+    # upload_data if it waits for libcurl. The tasks share this thread and
+    # record the first failure without yielding.
+    failed = Ref{Union{Task,Nothing}}(nothing)
+    spawn(f) = @async try
+        f()
+    catch
+        failed[] === nothing && !interrupted[] && (failed[] = current_task())
+        Curl.cancel!(downloader.multi, easy)
+        rethrow()
+    end
+    writer = spawn() do
+        for buf in easy.output
+            write(output, buf)
+        end
+    end
+    reporter = if progress !== nothing
+        spawn() do
+            for prog in easy.progress
+                progress(prog...)
             end
         end
+    end
+    uploader = have_input ? spawn(() -> upload_data(easy, input)) : nothing
+    try
+        # the writer ends once the transfer has ended and the output is drained
+        join_task(writer)
     finally
-        # detaches the handle after completion, or ends the request if a task
-        # above failed first
         try
+            # detaches the handle after completion, or ends the request if
+            # waiting was interrupted
             Curl.cancel!(downloader.multi, easy)
+            join_task(writer)
+            join_task(reporter)
         finally
             if interrupt_task !== nothing
                 notify(interrupt)
-                wait(interrupt_task)
+                join_task(interrupt_task)
+            end
+            # eof(input) can wait indefinitely on an open stream. If it returns
+            # later, upload_data sees that the request has ended before reading
+            # anything or touching the handle, so only wait once the input was
+            # closed.
+            if uploader !== nothing &&
+                    (closed[] || !@lock(downloader.multi.lock, easy.reading))
+                join_task(uploader)
             end
         end
     end
+    if failed[] === nothing && interrupt_task !== nothing && istaskfailed(interrupt_task)
+        failed[] = interrupt_task
+    end
+    failed[] === nothing || Base.throw(TaskFailedException(failed[]))
 
     set_response!(response, easy, url, throw)
 end
@@ -525,6 +555,17 @@ function set_response!(
 end
 
 ## helper functions ##
+
+# wait for `task` to finish, leaving its failure to the caller
+function join_task(task::Union{Task,Nothing})
+    task === nothing && return
+    try
+        wait(task)
+    catch err
+        err isa TaskFailedException && err.task === task || rethrow()
+    end
+    return
+end
 
 function p_func(progress::Function, input::ArgRead, output::ArgWrite)
     hasmethod(progress, NTuple{4,Int}) && return progress
