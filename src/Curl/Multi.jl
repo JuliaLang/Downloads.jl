@@ -73,7 +73,7 @@ end
 
 # adding & removing easy handles
 
-# Returns the CURLMcode.
+# Returns the CURLMcode. On failure, finish! ends the request with a CURLcode.
 function add_handle(multi::Multi, easy::Easy)
     # an easy can only be on one multi; leave it and its request alone
     easy.attached && return CURLM_ADDED_ALREADY
@@ -93,6 +93,10 @@ function add_handle(multi::Multi, easy::Easy)
         code == CURLM_RECURSIVE_API_CALL || apply_timeout!(multi)
         if code != CURLM_OK
             connect_semaphore_release(easy)
+            finish!(easy,
+                code == CURLM_RECURSIVE_API_CALL  ? CURLE_RECURSIVE_API_CALL :
+                code == CURLM_ABORTED_BY_CALLBACK ? CURLE_ABORTED_BY_CALLBACK :
+                                                    CURLE_FAILED_INIT)
         end
         return code
     end
