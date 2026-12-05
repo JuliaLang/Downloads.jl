@@ -23,9 +23,29 @@ function init!(multi::Multi)
 end
 
 function done!(multi::Multi)
+    handle = multi.handle
+    if handle != C_NULL && !isempty(multi.easies)
+        # Detach each easy explicitly: libcurl 8.7.1's curl_multi_cleanup detaches only
+        # the head of its msgsent list of completed handles.
+        recursive = false
+        for easy in copy(multi.easies)
+            code = @check curl_multi_remove_handle(handle, easy.handle)
+            recursive |= code == CURLM_RECURSIVE_API_CALL
+            code == CURLM_OK || continue
+            easy.attached = false
+            connect_semaphore_release(easy)
+            deleteat!(multi.easies, findlast(==(easy), multi.easies)::Int)
+        end
+        if !isempty(multi.easies)
+            # keep the multi alive for the easies libcurl wouldn't remove (e.g. when called
+            # from inside one of its callbacks, where cleanup would be refused as well)
+            recursive || apply_timeout!(multi)
+            return
+        end
+        unpreserve_handle(multi)
+    end
     stoptimer!(multi)
     multi.timeout = nothing
-    handle = multi.handle
     handle == C_NULL && return
     # Starting from LibCURL v8.10 we have to keep the handle non-NULL before calling the
     # cleanup function (<https://github.com/JuliaLang/Downloads.jl/issues/260>), but doing
@@ -53,17 +73,28 @@ end
 
 # adding & removing easy handles
 
+# Returns the CURLMcode.
 function add_handle(multi::Multi, easy::Easy)
+    # an easy can only be on one multi; leave it and its request alone
+    easy.attached && return CURLM_ADDED_ALREADY
+    # Not under the lock: permits are released under it. A caller already inside a
+    # libcurl callback holds the lock, though, and can block here if all are in use.
     connect_semaphore_acquire(easy)
     lock(multi.lock) do
-        if isempty(multi.easies)
-            preserve_handle(multi)
-        end
-        push!(multi.easies, easy)
         easy.multi = multi
         init!(multi)
-        @check curl_multi_add_handle(multi.handle, easy.handle)
-        apply_timeout!(multi)
+        code = @check curl_multi_add_handle(multi.handle, easy.handle)
+        if code == CURLM_OK
+            isempty(multi.easies) && preserve_handle(multi)
+            push!(multi.easies, easy)
+            easy.attached = true
+        end
+        # a recursive call did nothing; whoever made the outer call applies the timeout
+        code == CURLM_RECURSIVE_API_CALL || apply_timeout!(multi)
+        if code != CURLM_OK
+            connect_semaphore_release(easy)
+        end
+        return code
     end
 end
 
@@ -111,11 +142,23 @@ function start_timer(cb, timeout::Real)
     return timer
 end
 
+# Returns the CURLMcode. After a failure the easy may still be attached, so the multi
+# keeps it until a removal succeeds.
 function remove_handle(multi::Multi, easy::Easy)
     lock(multi.lock) do
-        @check curl_multi_remove_handle(multi.handle, easy.handle)
+        easy.attached || return CURLM_OK # e.g. done!(multi) detached it
+        code = @check curl_multi_remove_handle(multi.handle, easy.handle)
+        connect_semaphore_release(easy)
+        if code != CURLM_OK
+            code == CURLM_RECURSIVE_API_CALL || apply_timeout!(multi)
+            return code
+        end
+        easy.attached = false
         deleteat!(multi.easies, findlast(==(easy), multi.easies)::Int)
-        isempty(multi.easies) || return apply_timeout!(multi)
+        if !isempty(multi.easies)
+            apply_timeout!(multi)
+            return code
+        end
         # with no transfers left, the next add will request a fresh timeout
         multi.timeout = nothing
         stoptimer!(multi)
@@ -131,16 +174,17 @@ function remove_handle(multi::Multi, easy::Easy)
             end
         end
         unpreserve_handle(multi)
+        return code
     end
-    connect_semaphore_release(easy)
 end
 
-# Detach the handle if it is still attached and end its request, in one critical
-# section so that no callback for it runs in between. Safe to call again.
+# End the request and detach its handle, in one critical section so that no callback
+# for it runs in between. Safe to call again: if the removal fails, the easy stays
+# attached and a later call retries it.
 function cancel!(multi::Multi, easy::Easy)
     lock(multi.lock) do
         try
-            easy in multi.easies && remove_handle(multi, easy)
+            remove_handle(multi, easy)
         finally
             finish!(easy)
         end

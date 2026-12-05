@@ -930,6 +930,51 @@ end
         end
     end
 
+    @testset "handle bookkeeping" begin
+        logger = Test.TestLogger()
+        Base.CoreLogging.with_logger(logger) do
+            # a failed remove leaves the easy attached, so it must not be freed
+            multi, other = Curl.Multi(), Curl.Multi()
+            easy = Curl.Easy()
+            Curl.set_url(easy, "$server/delay/1")
+            @test Curl.add_handle(multi, easy) == Curl.CURLM_OK
+            lock(() -> Curl.init!(other), other.lock)
+            @test Curl.remove_handle(other, easy) == Curl.CURLM_BAD_EASY_HANDLE
+            @test easy.attached && easy in multi.easies && !easy.consem
+            Curl.done!(easy)
+            @test easy.handle != C_NULL
+            @test Curl.remove_handle(multi, easy) == Curl.CURLM_OK
+            @test !easy.attached && isempty(multi.easies)
+            Curl.done!(easy)
+            @test easy.handle == C_NULL
+
+            # closing the multi detaches its easies, including completed ones
+            easies = [Curl.Easy() for _ in 1:2]
+            for easy in easies
+                Curl.set_url(easy, "file://$(abspath(@__FILE__))")
+                @test Curl.add_handle(multi, easy) == Curl.CURLM_OK
+            end
+            @test timedwait(() -> all(e -> e.code != typemax(Curl.CURLcode), easies), 10) == :ok
+            lock(() -> Curl.done!(multi), multi.lock)
+            @test isempty(multi.easies)
+            for easy in easies
+                @test !easy.attached && !easy.consem
+                @test Curl.remove_handle(multi, easy) == Curl.CURLM_OK
+                # libcurl would refuse this if the easy still pointed at the old multi
+                @test Curl.add_handle(other, easy) == Curl.CURLM_OK
+                @test Curl.remove_handle(other, easy) == Curl.CURLM_OK
+                Curl.done!(easy)
+                @test easy.handle == C_NULL
+            end
+            Curl.done!(other)
+        end
+        @test timedwait(10) do
+            count(rec -> contains(string(rec.message), "curl_multi_remove_handle"),
+                logger.logs) == 1
+        end == :ok
+        @test timedwait(() -> Curl.CONNECT_SEMAPHORE.curr_cnt == 0, 10) == :ok
+    end
+
     @testset "exit waits for multi lock" begin
         script = """
         using Downloads, Downloads.Curl
