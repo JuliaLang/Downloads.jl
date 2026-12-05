@@ -231,7 +231,10 @@ function socket_callback(
         multi = unsafe_pointer_to_objref(multi_p)::Multi
         if watcher_p != C_NULL
             old_watcher = unsafe_pointer_to_objref(watcher_p)::FDWatcher
-            @check curl_multi_assign(multi.handle, sock, C_NULL)
+            # libcurl forgets a removed socket by itself, and multi.handle is already
+            # C_NULL if this comes from curl_multi_cleanup in done!'s pre-8.11 branch
+            action == CURL_POLL_REMOVE ||
+                @check curl_multi_assign(multi.handle, sock, C_NULL)
             unpreserve_handle(old_watcher)
         end
         if action in (CURL_POLL_IN, CURL_POLL_OUT, CURL_POLL_INOUT)
