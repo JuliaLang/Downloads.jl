@@ -371,15 +371,12 @@ function upload_data(easy::Easy, input::IO)
     while true
         data = eof(input) ? nothing : readavailable(input)
         easy.input === nothing && break
+        # read_callback may have notified `ready` before this data existed
+        reset(easy.ready)
         easy.input = data
         curl_easy_pause(easy.handle, Curl.CURLPAUSE_CONT)
         wait(easy.ready)
         easy.input === nothing && break
-        if hasmethod(reset, (Base.Event,))
-            reset(easy.ready)
-        else
-            easy.ready = Threads.Event()
-        end
     end
 end
 
