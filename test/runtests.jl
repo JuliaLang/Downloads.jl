@@ -20,6 +20,20 @@ function failing_socket_callback(
     return Curl.socket_callback(easy_h, sock, action, multi_p, watcher_p)
 end
 
+# Socket callback that returns -1, as socket_callback does on an unexpected error, so
+# that libcurl gives up on the multi. It forwards CURL_POLL_REMOVE, so that the watchers
+# of the real callback still get closed.
+function failing_multi_socket_callback(
+    easy_h    :: Ptr{Cvoid},
+    sock      :: Curl.curl_socket_t,
+    action    :: Cint,
+    multi_p   :: Ptr{Cvoid},
+    watcher_p :: Ptr{Cvoid},
+)::Cint
+    action == Curl.CURL_POLL_REMOVE || return -1
+    return Curl.socket_callback(easy_h, sock, action, multi_p, watcher_p)
+end
+
 expected_arg(arg) = arg
 @static if isdefined(ArgTools, :FileSpec)
     expected_arg(arg::ArgTools.FileSpec) = arg.path
@@ -1009,6 +1023,73 @@ end
             count(rec -> contains(string(rec.message), "curl_multi_remove_handle"),
                 logger.logs) == 1
         end == :ok
+        @test timedwait(() -> Curl.CONNECT_SEMAPHORE.curr_cnt == 0, 10) == :ok
+    end
+
+    @testset "multi failure" begin
+        poison!(multi) = lock(multi.lock) do
+            Curl.init!(multi)
+            Curl.setopt(multi, Curl.CURLMOPT_SOCKETFUNCTION, @cfunction(
+                failing_multi_socket_callback, Cint,
+                (Ptr{Cvoid}, Curl.curl_socket_t, Cint, Ptr{Cvoid}, Ptr{Cvoid})))
+        end
+        aborted(r) = r isa RequestError && r.code == Curl.CURLE_ABORTED_BY_CALLBACK
+        function bounded(f, timeout = 30)
+            t = @async f()
+            timedwait(() -> istaskdone(t), timeout) == :ok ? fetch(t) : :timed_out
+        end
+        dl = Downloader()
+        # the poisoned request opens its own connection, so its socket reaches the callback
+        dl.easy_hook = (easy, info) -> contains(info.url, "poison") &&
+            Curl.setopt(easy, Curl.CURLOPT_FRESH_CONNECT, true)
+        logger = Test.TestLogger()
+        Base.CoreLogging.with_logger(logger) do
+            # requests in flight when the multi fails all end
+            bystanders = [@async request("$server/delay/2"; output=IOBuffer(),
+                downloader=dl, throw=false) for _ in 1:3]
+            @test timedwait(() -> length(dl.multi.easies) == 3, 10) == :ok
+            poison!(dl.multi)
+            poisoned = @async request("$server/get?poison"; output=IOBuffer(),
+                downloader=dl, throw=false)
+            tasks = [bystanders; poisoned]
+            @test timedwait(() -> all(istaskdone, tasks), 10) == :ok
+            # A bystander's socket can trigger teardown before the poisoned request is
+            # added. In that case the poisoned request runs on a fresh multi.
+            if all(istaskdone, tasks)
+                @test all(aborted ∘ fetch, bystanders)
+                @test fetch(poisoned) isa Union{Response, RequestError}
+            end
+            @test isempty(dl.multi.easies)
+
+            # repeated failures leave the Downloader usable and leak no connect permits
+            for _ in 1:20
+                poison!(dl.multi)
+                r = bounded(() -> request("$server/get?poison";
+                    output=IOBuffer(), downloader=dl, throw=false))
+                @test aborted(r)
+                r === :timed_out && break
+            end
+        end
+        # also when libcurl doesn't report the callback's -1 (socket_callback then records
+        # it in multi.dead); here the next libcurl call is a removal that succeeds
+        multi = Curl.Multi()
+        easies = [Curl.Easy() for _ in 1:2]
+        for easy in easies
+            Curl.set_url(easy, "$server/delay/2")
+            @test Curl.add_handle(multi, easy) == Curl.CURLM_OK
+        end
+        lock(multi.lock) do
+            multi.dead = true
+            Curl.cancel!(multi, easies[1])
+            @test easies[2].finished && easies[2].code == Curl.CURLE_ABORTED_BY_CALLBACK
+            @test multi.handle == C_NULL && !multi.dead && isempty(multi.easies)
+        end
+        foreach(Curl.done!, easies)
+
+        @test bounded(() -> request("$server/get"; output=IOBuffer(),
+            downloader=dl)) isa Response
+        @test bounded(() -> request("$server/get"; output=IOBuffer(),
+            downloader=Downloader())) isa Response
         @test timedwait(() -> Curl.CONNECT_SEMAPHORE.curr_cnt == 0, 10) == :ok
     end
 
