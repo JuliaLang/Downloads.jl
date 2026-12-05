@@ -869,6 +869,8 @@ end
         dl = Downloader(grace=1)
         Downloads.download("$server/drip"; downloader=dl)
         Downloads.download("$server/drip"; downloader=dl)
+        @test timedwait(() -> dl.multi.handle == C_NULL, 10) == :ok
+        @test request("$server/get"; output=IOBuffer(), downloader=dl).status == 200
     end
 
     @testset "exit waits for multi lock" begin

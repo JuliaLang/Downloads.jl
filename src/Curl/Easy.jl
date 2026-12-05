@@ -398,6 +398,7 @@ function upload_data(easy::Easy, input::IO)
             reset(easy.ready)
             easy.input = data
             curl_easy_pause(easy.handle, Curl.CURLPAUSE_CONT)
+            apply_timeout!(multi)
         end
         wait(easy.ready)
         (@lock multi.lock easy.input === nothing) && return
