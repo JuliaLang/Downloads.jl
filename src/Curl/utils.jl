@@ -1,3 +1,16 @@
+# Julia 1.15 gives every task a cancellation scope: cancelling it makes the tasks
+# waiting under it throw a `CancellationRequest`, and a `^C` in the REPL cancels
+# the scope of the running evaluation.
+@static if isdefined(Base, :CANCEL_TOKEN)
+    # call `f()` with cancellation of the enclosing scope masked
+    shielded(f) = Base.ScopedValues.with(f, Base.CANCEL_TOKEN => nothing)
+    # throw a `CancellationRequest` if the enclosing scope has been cancelled
+    check_cancelled() = Base.@cancel_check
+else
+    shielded(f) = f()
+    check_cancelled() = nothing
+end
+
 # basic C stuff
 
 puts(s::Union{String,SubString{String}}) = ccall(:puts, Cint, (Ptr{Cchar},), s)
