@@ -402,6 +402,14 @@ end
 # feed data to read_callback
 function upload_data(easy::Easy, input::IO)
     multi = easy.multi::Multi
+    # Once the request has ended, the input is its owner's business. Checking
+    # that must not be cancelled: the request may have returned already.
+    stop() = shielded() do
+        @lock multi.lock begin
+            easy.reading = false
+            easy.input === nothing
+        end
+    end
     while true
         @lock multi.lock begin
             easy.input === nothing && return
@@ -410,24 +418,19 @@ function upload_data(easy::Easy, input::IO)
         done = try
             eof(input)
         catch
-            @lock multi.lock begin
-                easy.reading = false
-                # once the request has ended, the input is its owner's business
-                easy.input === nothing && return
-            end
+            stop() && return
             rethrow()
         end
         # the request may have ended while eof waited: leave the data to the
         # input's owner
-        @lock multi.lock begin
-            easy.reading = false
-            easy.input === nothing && return
-        end
+        stop() && return
         data = done ? nothing : readavailable(input)
         # Unpausing can run the multi's timer and socket callbacks. Resetting and
         # publishing under the same lock as read_callback rules out stale wakeups.
-        @lock multi.lock begin
-            easy.input === nothing && return
+        # Waiting for the lock can be cancelled, but settling a failed multi must
+        # not be, since it ends every request on it.
+        published = @lock multi.lock shielded() do
+            easy.input === nothing && return false
             reset(easy.ready)
             easy.input = data
             curl_easy_pause(easy.handle, Curl.CURLPAUSE_CONT)
@@ -435,7 +438,9 @@ function upload_data(easy::Easy, input::IO)
             # reports a callback abort for an allocation failure); socket_callback
             # records its own failure in multi.dead.
             settle!(multi, CURLM_OK)
+            return true
         end
+        published || return
         wait(easy.ready)
     end
 end

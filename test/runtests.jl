@@ -920,6 +920,115 @@ end
             end
         end
 
+        if VERSION >= v"1.15.0-DEV"
+            @testset "cancellation of the request's scope" begin
+                # how a `^C` arrives on Julia 1.15: the scope the request runs in
+                # is cancelled (using the function form of `with`, so that this
+                # file loads on older Julia)
+                in_scope(f, src) = Base.ScopedValues.with(f,
+                    Base.CANCEL_TOKEN => Base.CancellationToken(src))
+                released = Ref(false)
+                reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+                with_upload_server(reply, ready = () -> released[]) do url
+                    for interrupt in (nothing, Base.Event())
+                        released[] = false
+                        dl = Downloader()
+                        src = Base.CancellationTokenSource()
+                        # a request outside the cancelled scope, on the same
+                        # downloader, is not affected
+                        other = @async request(url; downloader = dl)
+                        cancelled = @async in_scope(src) do
+                            request(url; downloader = dl, interrupt)
+                        end
+                        @test timedwait(() -> length(dl.multi.easies) == 2, 10) === :ok
+                        Base.cancel!(src)
+                        @test timedwait(() -> istaskdone(cancelled), 10) === :ok
+                        @test cancelled.result isa Base.CancellationRequest
+                        # only the other request is still attached
+                        @test length(dl.multi.easies) == 1
+                        released[] = true
+                        @test within(() -> fetch(other)).status == 200
+                        @test isempty(dl.multi.easies)
+                        # and the downloader keeps working
+                        @test within(() -> request(url; downloader = dl)).status == 200
+                    end
+
+                    # cancellation outranks a failure of the request's tasks
+                    dl = Downloader()
+                    src = Base.CancellationTokenSource()
+                    gate = Base.Event()
+                    waiting = Ref(false)
+                    progress = function (dl_total, dl_now)
+                        dl_now == 2 || return
+                        waiting[] = true
+                        wait(gate)
+                    end
+                    cancelled = @async in_scope(src) do
+                        request(url; downloader = dl, output = IOBuffer(), progress)
+                    end
+                    # the transfer has ended, and teardown waits for the callback
+                    @test timedwait(() -> waiting[] && isempty(dl.multi.easies), 10) === :ok
+                    Base.cancel!(src)
+                    @test timedwait(() -> istaskdone(cancelled), 10) === :ok
+                    @test cancelled.result isa Base.CancellationRequest
+                end
+
+                # an upload waiting for input, with the multi's lock held by
+                # another task when the scope is cancelled
+                input = EndlessInput("abc")
+                with_upload_server("", ready = () -> false) do url
+                    dl = Downloader()
+                    src = Base.CancellationTokenSource()
+                    cancelled = @async in_scope(src) do
+                        request(url; method="PUT", input, downloader = dl)
+                    end
+                    @test timedwait(() -> input.reading > 0, 10) === :ok
+                    release = Base.Event()
+                    holder = @async lock(() -> wait(release), dl.multi.lock)
+                    @test timedwait(() -> islocked(dl.multi.lock), 10) === :ok
+                    Base.cancel!(src)
+                    # the request stays in teardown until the lock is released
+                    sleep(0.2)
+                    @test !istaskdone(cancelled)
+                    notify(release)
+                    @test timedwait(() -> istaskdone(cancelled), 10) === :ok
+                    @test cancelled.result isa Base.CancellationRequest
+                    wait(holder)
+                    @test isempty(dl.multi.easies)
+                    @test input_left_alone(input)
+                end
+
+                # resuming a streamed upload makes libcurl replace the socket's
+                # watcher from the request's task, and the watcher must not be
+                # cancelled with the request's scope
+                input = EndlessInput("")
+                log = mktemp() do path, io
+                    with_upload_server("", ready = () -> false) do url
+                        redirect_stderr(io) do
+                            src = Base.CancellationTokenSource()
+                            cancelled = @async in_scope(src) do
+                                request(url; method="PUT", input)
+                            end
+                            for _ in 1:5
+                                write(input.buf, rand(UInt8, 1000))
+                                sleep(0.2)
+                            end
+                            # the upload was resumed
+                            @test bytesavailable(input.buf) == 0
+                            Base.cancel!(src)
+                            @test timedwait(() -> istaskdone(cancelled), 10) === :ok
+                            @test cancelled.result isa Base.CancellationRequest
+                            sleep(0.5)
+                        end
+                    end
+                    close(io)
+                    read(path, String)
+                end
+                @test !occursin("CancellationRequest", log)
+                close(input)
+            end
+        end
+
         @testset "progress" begin
             url = "$server/drip"
             progress = []
