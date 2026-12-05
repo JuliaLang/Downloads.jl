@@ -863,6 +863,36 @@ end
                 @test response isa Downloads.Response
                 @test response.status == 413
                 @test input_left_alone(input)
+
+                # also when the request could have been interrupted
+                input = EndlessInput("abc")
+                response = within() do
+                    request(url; method="PUT", input, throw=false, interrupt=Base.Event())
+                end
+                @test response.status == 413
+                @test input_left_alone(input)
+            end
+
+            # an interrupt after the transfer has ended has no effect, also
+            # while the output is still being written
+            reply = "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx"
+            with_upload_server(reply, ready = () -> input.reading > 0) do url
+                input = EndlessInput("abc")
+                output = BlockingOutput()
+                easy = Ref{Curl.Easy}()
+                downloader = Downloader()
+                downloader.easy_hook = (e, info) -> easy[] = e
+                interrupt = Base.Event()
+                task = @async request(url; method="PUT", input, output, interrupt,
+                    downloader, throw=false)
+                @test timedwait(() -> output.writing && easy[].finished, 20) === :ok
+                notify(interrupt)
+                sleep(0.1)
+                notify(output.release)
+                response = within(() -> fetch(task))
+                @test response isa Downloads.Response
+                @test response.status == 413
+                @test input_left_alone(input)
             end
         end
 
