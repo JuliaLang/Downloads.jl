@@ -148,6 +148,12 @@ function __init__()
             w = w.value
             w isa Multi && @lock w.lock done!(w)
         end
+        # Don't let Julia tear down while woken tasks still run on other threads
+        # (bounded, in case one is stuck).
+        tasks = @lock BACKGROUND_TASKS_LOCK begin
+            splice!(BACKGROUND_TASKS, eachindex(BACKGROUND_TASKS))
+        end
+        timedwait(() -> all(istaskdone, tasks), 2.0)
     end
 end
 
