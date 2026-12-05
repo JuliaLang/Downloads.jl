@@ -239,31 +239,52 @@ function socket_callback(
         if action in (CURL_POLL_IN, CURL_POLL_OUT, CURL_POLL_INOUT)
             readable = action in (CURL_POLL_IN,  CURL_POLL_INOUT)
             writable = action in (CURL_POLL_OUT, CURL_POLL_INOUT)
-            watcher = FDWatcher(OS_HANDLE(sock), readable, writable)
-            preserve_handle(watcher)
-            watcher_p = pointer_from_objref(watcher)
-            if !iszero(@check curl_multi_assign(multi.handle, sock, watcher_p))
-                # curl will never pass this watcher back, so close it now (#313)
-                unpreserve_handle(watcher)
-                close(watcher)
-            else
-                task = @async while watcher.readable || watcher.writable # isopen(watcher)
-                    events = try
-                        wait(watcher)
-                    catch err
-                        err isa EOFError && return
-                        err isa Base.IOError || rethrow()
-                        FileWatching.FDEvent()
+            watcher = try
+                FDWatcher(OS_HANDLE(sock), readable, writable)
+            catch err
+                # e.g. EBADF if the socket is already closed (#253)
+                @async @error("socket_callback: cannot watch socket", sock, err=err, maxlog=1_000)
+                nothing
+            end
+            watching = false
+            if watcher !== nothing
+                preserve_handle(watcher)
+                watcher_p = pointer_from_objref(watcher)
+                if !iszero(@check curl_multi_assign(multi.handle, sock, watcher_p))
+                    # curl will never pass this watcher back, so close it now (#313)
+                    unpreserve_handle(watcher)
+                    close(watcher)
+                else
+                    watching = true
+                    task = @async while watcher.readable || watcher.writable # isopen(watcher)
+                        events = try
+                            wait(watcher)
+                        catch err
+                            err isa EOFError && return
+                            err isa Base.IOError || rethrow()
+                            FileWatching.FDEvent()
+                        end
+                        flags = CURL_CSELECT_IN  * isreadable(events) +
+                                CURL_CSELECT_OUT * iswritable(events) +
+                                CURL_CSELECT_ERR * (events.disconnect || events.timedout)
+                        lock(multi.lock) do
+                            watcher.readable || watcher.writable || return # !isopen
+                            do_multi(multi, sock, flags)
+                        end
                     end
-                    flags = CURL_CSELECT_IN  * isreadable(events) +
-                            CURL_CSELECT_OUT * iswritable(events) +
-                            CURL_CSELECT_ERR * (events.disconnect || events.timedout)
-                    lock(multi.lock) do
-                        watcher.readable || watcher.writable || return # !isopen
-                        do_multi(multi, sock, flags)
-                    end
+                    errormonitor(task)
+                    track_task(task)
                 end
-                @isdefined(errormonitor) && errormonitor(task)
+            end
+            if !watching
+                # Returning -1 would disable the whole multi. Let libcurl check the socket
+                # after the callback returns. Its number may have been reused by then, and
+                # a bare CURL_CSELECT_ERR fails the transfer on libcurl 8.7.1.
+                task = @async lock(multi.lock) do
+                    multi.handle == C_NULL && return
+                    do_multi(multi, sock, 0)
+                end
+                errormonitor(task)
                 track_task(task)
             end
         end
