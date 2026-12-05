@@ -11,6 +11,7 @@ mutable struct Easy
     errbuf   :: Vector{UInt8}
     debug    :: Union{Function,Nothing}
     consem   :: Bool
+    multi    :: Any # the Multi this handle was added to (Multi is defined below)
 end
 
 const EMPTY_BYTE_VECTOR = UInt8[]
@@ -29,6 +30,7 @@ function Easy()
         zeros(UInt8, CURL_ERROR_SIZE),
         nothing,
         false,
+        nothing,
     )
     finalizer(done!, easy)
     add_callbacks(easy)
@@ -42,6 +44,7 @@ function done!(easy::Easy)
     curl_easy_cleanup(easy.handle)
     curl_slist_free_all(easy.req_hdrs)
     easy.handle = C_NULL
+    easy.multi = nothing # don't keep the multi alive through a retained Easy
     return
 end
 
@@ -368,15 +371,19 @@ end
 
 # feed data to read_callback
 function upload_data(easy::Easy, input::IO)
+    multi = easy.multi::Multi
     while true
         data = eof(input) ? nothing : readavailable(input)
-        easy.input === nothing && break
-        # read_callback may have notified `ready` before this data existed
-        reset(easy.ready)
-        easy.input = data
-        curl_easy_pause(easy.handle, Curl.CURLPAUSE_CONT)
+        # Unpausing can run the multi's timer and socket callbacks. Resetting and
+        # publishing under the same lock as read_callback rules out stale wakeups.
+        @lock multi.lock begin
+            easy.input === nothing && return
+            reset(easy.ready)
+            easy.input = data
+            curl_easy_pause(easy.handle, Curl.CURLPAUSE_CONT)
+        end
         wait(easy.ready)
-        easy.input === nothing && break
+        (@lock multi.lock easy.input === nothing) && return
     end
 end
 

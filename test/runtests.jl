@@ -596,6 +596,7 @@ end
 
         # the same, deterministically, by calling the read callback by hand
         Curl.with_handle(Curl.Easy()) do easy
+            easy.multi = Curl.Multi() # upload_data takes the lock of the easy's multi
             buf = zeros(UInt8, 16)
             read_callback() = GC.@preserve buf easy Curl.read_callback(
                 Ptr{Cchar}(pointer(buf)), Csize_t(1), Csize_t(length(buf)),
@@ -612,6 +613,21 @@ end
             @test timedwait(() -> istaskdone(upload), 5) === :ok
             istaskdone(upload) && wait(upload)
         end
+    end
+
+    @testset "threaded uploads" begin
+        script = joinpath(@__DIR__, "threaded_uploads.jl")
+        cmd = `$(Base.julia_cmd()) --threads=4 --project=$(Base.active_project()) $script`
+        output = Pipe()
+        proc = run(pipeline(cmd, stdout=output, stderr=output), wait=false)
+        close(output.in)
+        log = @async read(output, String)
+        # a regression typically hangs the downloader; fail instead of stalling CI
+        exited = timedwait(() -> process_exited(proc), 120) === :ok
+        exited || kill(proc, Base.SIGKILL)
+        @test exited
+        @test success(proc)
+        @test first(fetch(log), 1000) == "ok\n"
     end
 
     @testset "request API" begin
