@@ -347,9 +347,13 @@ object no matter what the status code of the response is. If there is an error
 with getting a response at all, then a `RequestError` is thrown or returned.
 
 If the `interrupt` keyword argument is provided, it must be a `Base.Event` object.
-If the event is triggered while the request is in progress, the request will be
-cancelled and an error will be thrown. This can be used to interrupt a long
-running request, for example if the user wants to cancel a download.
+If the event is triggered while the transfer is still active, the transfer is
+cancelled, the input is closed, and a `RequestError` is thrown (or returned, if
+`throw` is false). Once the transfer has ended, the event has no effect, even
+while output is still being written. This can be used to interrupt a long
+running request, for example if the user wants to cancel a download. An input
+stream is otherwise left open, also when the server replies before the upload
+has finished.
 """
 function request(
     url        :: AbstractString;
@@ -466,13 +470,20 @@ function perform_request!(
     interrupt_task = if interrupt !== nothing
         @async begin
             wait(interrupt)
-            interrupted[] = true
             try
-                Curl.cancel!(downloader.multi, easy)
+                # teardown also sets the event to release this task, and once
+                # the transfer has ended the event has no effect
+                @lock downloader.multi.lock begin
+                    easy.finished && return
+                    interrupted[] = true
+                    Curl.cancel!(downloader.multi, easy)
+                end
             finally
-                # wakes upload_data if it is blocked reading the input
-                close(input)
-                closed[] = true
+                if interrupted[]
+                    # wakes upload_data if it is blocked reading the input
+                    close(input)
+                    closed[] = true
+                end
             end
         end
     end
