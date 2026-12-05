@@ -779,6 +779,24 @@ end
         Downloads.download("$server/drip"; downloader=dl)
     end
 
+    @testset "exit waits for multi lock" begin
+        script = """
+        using Downloads, Downloads.Curl
+        multi = Downloads.Downloader().multi
+        held = Base.Event()
+        Threads.@spawn lock(multi.lock) do
+            Curl.init!(multi)
+            notify(held)
+            sleep(0.5)
+            multi.handle == C_NULL || Core.println("handle alive")
+        end
+        wait(held)
+        exit()
+        """
+        cmd = `$(Base.julia_cmd()) --project=$(Base.active_project()) -e $script`
+        @test readchomp(cmd) == "handle alive"
+    end
+
     @testset "Input body size" begin
         # Test mechanism to detect the body size from the request(; input) argument
         @test Downloads.arg_read_size(@__FILE__) == filesize(@__FILE__)

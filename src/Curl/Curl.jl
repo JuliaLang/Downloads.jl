@@ -139,13 +139,14 @@ include("Multi.jl")
 function __init__()
     @check curl_global_init(CURL_GLOBAL_ALL)
 
-    # Close any Multis and their timers at exit that haven't been finalized by then
+    # Close any Multis and their timers at exit that haven't been finalized by then.
+    # Tasks on other threads may still be driving a Multi, so take its lock.
     Base.atexit() do
         while true
             w = @lock MULTIS_LOCK (isempty(MULTIS) ? nothing : pop!(MULTIS))
             w === nothing && break
             w = w.value
-            w isa Multi && done!(w)
+            w isa Multi && @lock w.lock done!(w)
         end
     end
 end
