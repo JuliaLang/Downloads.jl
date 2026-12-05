@@ -11,6 +11,7 @@ mutable struct Easy
     errbuf   :: Vector{UInt8}
     debug    :: Union{Function,Nothing}
     consem   :: Bool
+    lock     :: ReentrantLock # lock of the Multi this handle was added to
 end
 
 const EMPTY_BYTE_VECTOR = UInt8[]
@@ -29,6 +30,7 @@ function Easy()
         zeros(UInt8, CURL_ERROR_SIZE),
         nothing,
         false,
+        ReentrantLock(),
     )
     finalizer(done!, easy)
     add_callbacks(easy)
@@ -370,16 +372,16 @@ end
 function upload_data(easy::Easy, input::IO)
     while true
         data = eof(input) ? nothing : readavailable(input)
-        easy.input === nothing && break
-        easy.input = data
-        curl_easy_pause(easy.handle, Curl.CURLPAUSE_CONT)
-        wait(easy.ready)
-        easy.input === nothing && break
-        if hasmethod(reset, (Base.Event,))
+        # Unpausing can run the multi's timer and socket callbacks. Resetting and
+        # publishing under the same lock as read_callback rules out stale wakeups.
+        @lock easy.lock begin
+            easy.input === nothing && return
             reset(easy.ready)
-        else
-            easy.ready = Threads.Event()
+            easy.input = data
+            curl_easy_pause(easy.handle, Curl.CURLPAUSE_CONT)
         end
+        wait(easy.ready)
+        (@lock easy.lock easy.input === nothing) && return
     end
 end
 

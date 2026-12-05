@@ -467,7 +467,11 @@ function perform_request!(
             # wait for the interrupt event
             wait(interrupt)
             # cancel the request
-            remove_handle(downloader.multi, easy)
+            @lock downloader.multi.lock begin
+                remove_handle(downloader.multi, easy)
+                # libcurl won't ask for more data, so tell upload_data to stop
+                easy.input = nothing
+            end
             close(easy.output)
             close(easy.progress)
             Threads.atomic_xchg!(interrupted, true)
