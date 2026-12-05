@@ -134,11 +134,16 @@ let m = match(r"^libcurl/(\d+\.\d+\.\d+)\b", CURL_VERSION_STR)
     global const USER_AGENT = "curl/$curl julia/$julia"
 end
 
+# Cleanup order depends on the loaded libcurl. The precompile cache may have been built
+# with a different version on the library path (#313).
+const LIBCURL_VERSION_NUM = Ref{Cuint}(0)
+
 include("Easy.jl")
 include("Multi.jl")
 
 function __init__()
     @check curl_global_init(CURL_GLOBAL_ALL)
+    LIBCURL_VERSION_NUM[] = unsafe_load(curl_version_info(CURLVERSION_NOW)).version_num
 
     # Close any Multis and their timers at exit that haven't been finalized by then.
     # Tasks on other threads may still be driving a Multi, so take its lock.
