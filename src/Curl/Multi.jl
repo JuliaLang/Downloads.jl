@@ -58,7 +58,7 @@ function done!(multi::Multi)
     # so with Curl v8.10 causes an assertion failure
     # (<https://github.com/JuliaLang/Downloads.jl/issues/260#issuecomment-2452772273>),
     # that's fixed only with curl 8.11.
-    @static if CURL_VERSION < v"8.11"
+    if LIBCURL_VERSION_NUM[] < 0x080b00
         multi.handle = C_NULL
         curl_multi_cleanup(handle)
     else

@@ -43,6 +43,8 @@ end
     @testset "libcurl configuration" begin
         julia = "$(VERSION.major).$(VERSION.minor)"
         @test Curl.USER_AGENT == "curl/$(Curl.CURL_VERSION) julia/$julia"
+        @test Curl.LIBCURL_VERSION_NUM[] ==
+            unsafe_load(Curl.curl_version_info(Curl.CURLVERSION_NOW)).version_num
         if Curl.CURL_VERSION < v"8.15"
             @test Curl.SYSTEM_SSL == Sys.iswindows() | Sys.isapple()
         else
