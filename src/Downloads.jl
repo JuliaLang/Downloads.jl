@@ -354,6 +354,11 @@ while output is still being written. This can be used to interrupt a long
 running request, for example if the user wants to cancel a download. An input
 stream is otherwise left open, also when the server replies before the upload
 has finished.
+
+On Julia 1.15 and later, cancelling the scope in which `request` runs (which is
+what a `^C` in the REPL does) cancels an active transfer, and after cleaning up
+`request` throws a `CancellationRequest`, even if `throw` is false. Requests
+outside that scope can keep using the same downloader.
 """
 function request(
     url        :: AbstractString;
@@ -463,26 +468,31 @@ function perform_request!(
     easy_hook(downloader, easy, info)
 
     # do the request
-    add_handle(downloader.multi, easy) == Curl.CURLM_OK ||
+    if add_handle(downloader.multi, easy) != Curl.CURLM_OK
+        Curl.check_cancelled()
         return set_response!(response, easy, url, throw)
+    end
     interrupted = Ref(false)
     closed = Ref(false)
     interrupt_task = if interrupt !== nothing
-        @async begin
-            wait(interrupt)
-            try
-                # teardown also sets the event to release this task, and once
-                # the transfer has ended the event has no effect
-                @lock downloader.multi.lock begin
-                    easy.finished && return
-                    interrupted[] = true
-                    Curl.cancel!(downloader.multi, easy)
-                end
-            finally
-                if interrupted[]
-                    # wakes upload_data if it is blocked reading the input
-                    close(input)
-                    closed[] = true
+        # teardown must be able to release this task after scope cancellation
+        Curl.shielded() do
+            @async begin
+                wait(interrupt)
+                try
+                    # teardown also sets the event to release this task, and
+                    # once the transfer has ended the event has no effect
+                    @lock downloader.multi.lock begin
+                        easy.finished && return
+                        interrupted[] = true
+                        Curl.cancel!(downloader.multi, easy)
+                    end
+                finally
+                    if interrupted[]
+                        # wakes upload_data if it is blocked reading the input
+                        close(input)
+                        closed[] = true
+                    end
                 end
             end
         end
@@ -495,7 +505,7 @@ function perform_request!(
         f()
     catch
         failed[] === nothing && !interrupted[] && (failed[] = current_task())
-        Curl.cancel!(downloader.multi, easy)
+        Curl.shielded(() -> Curl.cancel!(downloader.multi, easy))
         rethrow()
     end
     writer = spawn() do
@@ -515,27 +525,33 @@ function perform_request!(
         # the writer ends once the transfer has ended and the output is drained
         join_task(writer)
     finally
-        try
-            # detaches the handle after completion, or ends the request if
-            # waiting was interrupted
-            Curl.cancel!(downloader.multi, easy)
-            join_task(writer)
-            join_task(reporter)
-        finally
-            if interrupt_task !== nothing
-                notify(interrupt)
-                join_task(interrupt_task)
-            end
-            # eof(input) can wait indefinitely on an open stream. If it returns
-            # later, upload_data sees that the request has ended before reading
-            # anything or touching the handle, so only wait once the input was
-            # closed.
-            if uploader !== nothing &&
-                    (closed[] || !@lock(downloader.multi.lock, easy.reading))
-                join_task(uploader)
+        # detach the handle before with_handle frees it, even if the multi lock
+        # is contended when the scope has been cancelled
+        Curl.shielded() do
+            try
+                # detaches the handle after completion, or ends the request if
+                # waiting was interrupted
+                Curl.cancel!(downloader.multi, easy)
+                join_task(writer)
+                join_task(reporter)
+            finally
+                if interrupt_task !== nothing
+                    notify(interrupt)
+                    join_task(interrupt_task)
+                end
+                # eof(input) can wait indefinitely on an open stream. If it
+                # returns later, upload_data sees that the request has ended
+                # before reading anything or touching the handle, so only wait
+                # once the input was closed.
+                if uploader !== nothing &&
+                        (closed[] || !@lock(downloader.multi.lock, easy.reading))
+                    join_task(uploader)
+                end
             end
         end
     end
+    # report scope cancellation before a failure of the tasks above
+    Curl.check_cancelled()
     if failed[] === nothing && interrupt_task !== nothing && istaskfailed(interrupt_task)
         failed[] = interrupt_task
     end
