@@ -176,7 +176,9 @@ function remove_handle(multi::Multi, easy::Easy)
                     lock(multi.lock) do
                         multi.timer === timer || return
                         multi.timer = nothing
-                        done!(multi)
+                        # an add normally replaces this timer, but don't rely on libcurl
+                        # requesting a new timeout
+                        isempty(multi.easies) && done!(multi)
                     end
                 end
             end
