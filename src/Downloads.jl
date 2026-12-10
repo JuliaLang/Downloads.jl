@@ -34,6 +34,14 @@ garbage collected, whichever comes first. If the grace period is set to zero,
 all resources will be cleaned up immediately as soon as there are no more
 ongoing downloads in progress. If the grace period is set to `Inf` then
 resources are not cleaned up until `Downloader` is garbage collected.
+
+`download` and `request` can be called from any number of tasks on any threads,
+and these tasks can share a `Downloader`, including the default one. A
+`Downloader` can have many transfers in flight, but only one thread at a time
+drives them, including their TLS processing. If that limits throughput, share
+a few `Downloader` objects among the tasks; each has its own connection pool.
+Avoid a new `Downloader` per request: connections can't be reused across
+requests, and each one keeps its idle connections open for its grace period.
 """
 mutable struct Downloader
     multi::Multi
@@ -631,6 +639,8 @@ end
         downloader :: Downloader
 
 Set the default `Downloader`. If no argument is provided, resets the default downloader so that a fresh one is created the next time the default downloader is needed.
+This can be called while other tasks make requests; requests that have already
+picked up the previous default keep using it.
 """
 function default_downloader!(
     downloader :: Union{Downloader, Nothing} = nothing
