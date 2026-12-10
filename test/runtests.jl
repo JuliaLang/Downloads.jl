@@ -1,5 +1,25 @@
 include("setup.jl")
 
+# Substitute an unopened descriptor once to reproduce #253 while the real socket stays
+# open but unwatched. Use a positive number: the deferred socket action reaches libcurl's
+# socket hash, which crashes on a negative descriptor in 8.22.
+const UNWATCHABLE_SOCKET_OF = Ref{Ptr{Cvoid}}(C_NULL)
+
+function failing_socket_callback(
+    easy_h    :: Ptr{Cvoid},
+    sock      :: Curl.curl_socket_t,
+    action    :: Cint,
+    multi_p   :: Ptr{Cvoid},
+    watcher_p :: Ptr{Cvoid},
+)::Cint
+    if easy_h == UNWATCHABLE_SOCKET_OF[] && action != Curl.CURL_POLL_REMOVE &&
+            watcher_p == C_NULL
+        UNWATCHABLE_SOCKET_OF[] = C_NULL
+        sock = Curl.curl_socket_t(typemax(Int16))
+    end
+    return Curl.socket_callback(easy_h, sock, action, multi_p, watcher_p)
+end
+
 expected_arg(arg) = arg
 @static if isdefined(ArgTools, :FileSpec)
     expected_arg(arg::ArgTools.FileSpec) = arg.path
@@ -869,6 +889,45 @@ end
         dl = Downloader(grace=1)
         Downloads.download("$server/drip"; downloader=dl)
         Downloads.download("$server/drip"; downloader=dl)
+        @test timedwait(() -> dl.multi.handle == C_NULL, 10) == :ok
+        @test request("$server/get"; output=IOBuffer(), downloader=dl).status == 200
+    end
+
+    @testset "unwatchable socket" begin
+        if Sys.iswindows()
+            @test_skip "uses POSIX file descriptors"
+        else
+            logger = Test.TestLogger()
+            dl = Downloader(grace=Inf)
+            lock(dl.multi.lock) do
+                Curl.init!(dl.multi)
+                Curl.setopt(dl.multi, Curl.CURLMOPT_SOCKETFUNCTION, @cfunction(
+                    failing_socket_callback, Cint,
+                    (Ptr{Cvoid}, Curl.curl_socket_t, Cint, Ptr{Cvoid}, Ptr{Cvoid})))
+            end
+            dl.easy_hook = (easy, info) -> if contains(info.url, "hide")
+                UNWATCHABLE_SOCKET_OF[] = easy.handle
+                Curl.setopt(easy, Curl.CURLOPT_FRESH_CONNECT, true)
+            end
+            Base.CoreLogging.with_logger(logger) do
+                sibling = @async request("$server/delay/2"; output=IOBuffer(), downloader=dl)
+                sleep(0.5)
+                @test !istaskdone(sibling)
+                hidden = @async request("$server/get?hide";
+                    output=IOBuffer(), downloader=dl, timeout=5, throw=false)
+                done = timedwait(() -> istaskdone(sibling) && istaskdone(hidden), 30)
+                @test done == :ok
+                if done == :ok
+                    @test fetch(sibling).status == 200
+                    @test fetch(hidden) isa Union{Response, RequestError}
+                end
+            end
+            @test UNWATCHABLE_SOCKET_OF[] == C_NULL
+            again = @async request("$server/get"; output=IOBuffer(), downloader=dl)
+            @test timedwait(() -> istaskdone(again), 30) == :ok
+            istaskdone(again) && @test fetch(again).status == 200
+            @test any(rec -> contains(string(rec.message), "cannot watch socket"), logger.logs)
+        end
     end
 
     @testset "exit waits for multi lock" begin
