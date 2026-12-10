@@ -353,7 +353,10 @@ cancelled, the input is closed, and a `RequestError` is thrown (or returned, if
 while output is still being written. This can be used to interrupt a long
 running request, for example if the user wants to cancel a download. An input
 stream is otherwise left open, also when the server replies before the upload
-has finished.
+has finished. `request` never triggers the event itself, so one event can be
+reused, and shared by concurrent requests: triggering it interrupts those that
+are active. An autoreset `Base.Event(true)` wakes only one waiting request,
+whose transfer may already have ended.
 
 On Julia 1.15 and later, cancelling the scope in which `request` runs (which is
 what a `^C` in the REPL does) cancels an active transfer, and after cleaning up
@@ -474,13 +477,13 @@ function perform_request!(
     end
     interrupted = Ref(false)
     closed = Ref(false)
-    interrupt_task = if interrupt !== nothing
+    interrupt_wait = interrupt === nothing ? nothing : InterruptWait(interrupt)
+    interrupt_task = if interrupt_wait !== nothing
         # teardown must be able to release this task after scope cancellation
         Curl.shielded() do
             @async begin
-                wait(interrupt)
+                wait(interrupt_wait) || return
                 try
-                    # teardown also sets the event to release this task, and
                     # once the transfer has ended the event has no effect
                     @lock downloader.multi.lock begin
                         easy.finished && return
@@ -535,8 +538,8 @@ function perform_request!(
                 join_task(writer)
                 join_task(reporter)
             finally
-                if interrupt_task !== nothing
-                    notify(interrupt)
+                if interrupt_wait !== nothing
+                    release!(interrupt_wait)
                     join_task(interrupt_task)
                 end
                 # eof(input) can wait indefinitely on an open stream. If it
@@ -582,6 +585,68 @@ function set_response!(
 end
 
 ## helper functions ##
+
+# A request's wait for the caller's interrupt event. `release!` ends it without setting
+# the event or taking a signal from another waiter, so that one event can serve many
+# requests, also concurrently, and no task stays blocked on it after a request.
+@static if VERSION >= v"1.15.0-DEV"
+    struct InterruptWait
+        event  :: Base.Event
+        source :: Base.CancellationTokenSource
+    end
+    InterruptWait(event::Base.Event) = InterruptWait(event, Base.CancellationTokenSource())
+
+    # whether the event fired before `release!`
+    function Base.wait(w::InterruptWait)
+        try
+            wait(w.event; cancel = Base.CancellationToken(w.source))
+            return true
+        catch err
+            err isa Base.CancellationRequest || rethrow()
+            return false
+        end
+    end
+
+    release!(w::InterruptWait) = (Base.cancel!(w.source); nothing)
+else
+    # Before 1.15 a wait can't be cancelled, so `release!` takes the waiting task off the
+    # event's queue and resumes it, under the lock that guards the queue. This relies on
+    # the internals of `Base.Event` and `Threads.Condition`, unchanged from 1.10 to 1.14.
+    mutable struct InterruptWait
+        const event :: Base.Event
+        waiter      :: Union{Task,Nothing}
+        released    :: Bool # ended by `release!` before the event fired
+        InterruptWait(event::Base.Event) = new(event, nothing, false)
+    end
+
+    function Base.wait(w::InterruptWait)
+        @lock w.event.notify begin
+            w.released && return false
+            w.waiter = current_task()
+            try
+                wait(w.event) # releases the lock while blocked
+            finally
+                w.waiter = nothing
+            end
+            return !w.released
+        end
+    end
+
+    function release!(w::InterruptWait)
+        cond = w.event.notify
+        @lock cond begin
+            t = w.waiter
+            if t === nothing
+                w.released = true
+            elseif t in cond.waitq
+                w.released = true
+                Base.list_deletefirst!(cond.waitq, t)
+                schedule(t)
+            end
+        end
+        return
+    end
+end
 
 # wait for `task` to finish, leaving its failure to the caller
 function join_task(task::Union{Task,Nothing})
