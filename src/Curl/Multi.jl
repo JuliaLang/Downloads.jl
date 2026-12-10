@@ -58,6 +58,7 @@ function add_handle(multi::Multi, easy::Easy)
             preserve_handle(multi)
         end
         push!(multi.easies, easy)
+        easy.multi = multi
         init!(multi)
         @check curl_multi_add_handle(multi.handle, easy.handle)
     end
@@ -65,6 +66,47 @@ end
 
 const MULTIS_LOCK = Base.ReentrantLock()
 const MULTIS = WeakRef[]
+
+# Workaround for JuliaLang/julia#65497: Julia can crash at exit while another thread still
+# compiles, as socket watcher and timer tasks woken by closing the multis may, so the exit
+# hook waits for them. Remove this, `track_task`, that wait, and `start_timer` (back to
+# `Timer(cb, timeout)`) once all supported Julia versions have JuliaLang/julia#65500.
+# A spin lock, because tasks are tracked from libcurl callbacks, which must not yield.
+const BACKGROUND_TASKS = Task[]
+const BACKGROUND_TASKS_LOCK = Threads.SpinLock()
+
+function track_task(task::Task)
+    # a package image can't hold tasks, and on Julia 1.10 it is written before the exit
+    # hook runs
+    ccall(:jl_generating_output, Cint, ()) == 0 || return
+    @lock BACKGROUND_TASKS_LOCK begin
+        filter!(!istaskdone, BACKGROUND_TASKS)
+        push!(BACKGROUND_TASKS, task)
+    end
+end
+
+# `Timer(cb, timeout)` with its task tracked (see `BACKGROUND_TASKS`). Errors are reported
+# from the task itself, since an `errormonitor` task would not be waited for.
+function start_timer(cb, timeout::Real)
+    timer = Timer(timeout)
+    task = Task() do
+        # Like `Timer(cb)`, return quietly if the timer is closed before it fires: libcurl
+        # replaces its timer all the time, and `wait` would throw an EOFError each time,
+        # whose backtrace can deadlock with the JIT on 32-bit Windows
+        # (JuliaLang/julia#65506, fixed by JuliaLang/julia#65508).
+        Base._trywait(timer) || return
+        try
+            cb(timer)
+        catch err
+            write(stderr, "Error in Timer:\n")
+            showerror(stderr, err, catch_backtrace())
+        end
+    end
+    task.sticky = current_task().sticky
+    track_task(task)
+    schedule(task)
+    return timer
+end
 
 function remove_handle(multi::Multi, easy::Easy)
     lock(multi.lock) do
@@ -75,7 +117,7 @@ function remove_handle(multi::Multi, easy::Easy)
         if multi.grace <= 0
             done!(multi)
         elseif 0 < multi.grace < typemax(multi.grace)
-            multi.timer = Timer(multi.grace/1000) do timer
+            multi.timer = start_timer(multi.grace/1000) do timer
                 lock(multi.lock) do
                     multi.timer === timer || return
                     multi.timer = nothing
@@ -141,7 +183,7 @@ function timer_callback(
         @assert multi_h == multi.handle
         stoptimer!(multi)
         if timeout_ms >= 0
-            multi.timer = Timer(timeout_ms/1000) do timer
+            multi.timer = start_timer(timeout_ms/1000) do timer
                 lock(multi.lock) do
                     multi.timer === timer || return
                     multi.timer = nothing
@@ -202,6 +244,7 @@ function socket_callback(
                 end
             end
             @isdefined(errormonitor) && errormonitor(task)
+            track_task(task)
         else
             lock(multi.lock) do
                 check_multi_info(multi)
