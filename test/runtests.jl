@@ -650,7 +650,7 @@ end
 
     @testset "threaded uploads" begin
         script = joinpath(@__DIR__, "threaded_uploads.jl")
-        cmd = `$(Base.julia_cmd()) --threads=4 --project=$(Base.active_project()) $script`
+        cmd = `$(julia_cmd()) --threads=4 $script`
         output = Pipe()
         proc = run(pipeline(cmd, stdout=output, stderr=output), wait=false)
         close(output.in)
@@ -1508,7 +1508,7 @@ end
         wait(held)
         exit()
         """
-        cmd = `$(Base.julia_cmd()) --project=$(Base.active_project()) -e $script`
+        cmd = `$(julia_cmd()) -e $script`
         @test readchomp(cmd) == "handle alive"
     end
 
