@@ -164,6 +164,34 @@ function with_upload_server(f, response::String; ready::Function = () -> true)
     end
 end
 
+# Serve `GET /delay/<seconds>?id=<id>` like httpbingo, without TLS: reply after the
+# delay with the id in a JSON body, then close the connection.
+function with_delay_server(f)
+    listener = listen(Sockets.localhost, 0)
+    port = getsockname(listener)[2]
+    @async try
+        while true
+            client = accept(listener)
+            @async try
+                m = match(r"^GET /delay/(\d+)\?id=(\d+) ", readuntil(client, "\r\n\r\n"))
+                sleep(parse(Int, m[1]))
+                body = """{"args": {"id": ["$(m[2])"]}}"""
+                write(client, "HTTP/1.1 200 OK\r\nContent-Length: $(sizeof(body))\r\n",
+                      "Connection: close\r\n\r\n", body)
+            catch
+            finally
+                close(client)
+            end
+        end
+    catch
+    end
+    try
+        f("http://127.0.0.1:$port")
+    finally
+        close(listener)
+    end
+end
+
 # Run `f` in a task and give up on it after `timeout` seconds, so that a hang
 # fails the test instead of stalling the suite.
 function within(f, timeout::Real = 20)
