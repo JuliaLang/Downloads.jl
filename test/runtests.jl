@@ -597,6 +597,19 @@ end
             end
         end
 
+        @testset "failing output" begin
+            # when one of the request's tasks fails, the others are woken up
+            easy = Ref{Curl.Easy}()
+            downloader = Downloader()
+            downloader.easy_hook = (e, info) -> easy[] = e
+            output = IOBuffer()
+            close(output)
+            @test_throws TaskFailedException request("$server/drip"; output, downloader,
+                progress = (_...) -> nothing)
+            @test !isopen(easy[].output)
+            @test !isopen(easy[].progress)
+        end
+
         @testset "progress" begin
             url = "$server/drip"
             progress = []
