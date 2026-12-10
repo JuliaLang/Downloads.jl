@@ -113,7 +113,8 @@ end
 
     # https://github.com/JuliaLang/Downloads.jl/issues/131
     @testset "head request" begin
-        url = server * "/image/jpeg"
+        # newer httpbingo versions send no content-length for HEAD /image/jpeg (#210)
+        url = server * "/range/1024"
         output = IOBuffer()
         resp = request(url; method="HEAD", output)
         @test resp isa Response
