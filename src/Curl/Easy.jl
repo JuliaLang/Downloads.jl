@@ -177,13 +177,11 @@ end
 function set_timeout(easy::Easy, timeout::Real)
     timeout > 0 ||
         throw(ArgumentError("timeout must be positive, got $timeout"))
-    if timeout ≤ typemax(Clong) ÷ 1000
-        timeout_ms = round(Clong, timeout * 1000)
-        setopt(easy, CURLOPT_TIMEOUT_MS, timeout_ms)
-    else
-        timeout = timeout ≤ typemax(Clong) ? round(Clong, timeout) : Clong(0)
-        setopt(easy, CURLOPT_TIMEOUT, timeout)
-    end
+    # 0 means no timeout, so round tiny timeouts up to 1 ms, and treat timeouts too
+    # long for a `long` in milliseconds as none (libcurl rejects some in seconds)
+    timeout_ms = timeout ≤ typemax(Clong) ÷ 1000 ?
+        max(Clong(1), round(Clong, timeout * 1000)) : Clong(0)
+    setopt(easy, CURLOPT_TIMEOUT_MS, timeout_ms)
 end
 
 function add_header(easy::Easy, hdr::Union{String, SubString{String}})
