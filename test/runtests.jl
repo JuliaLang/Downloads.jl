@@ -638,6 +638,41 @@ end
             end
         end
 
+        @testset "interrupt event is left alone" begin
+            @testset "reused by sequential requests" begin
+                ev = Base.Event()
+                for _ in 1:2
+                    @test request("$server/get"; output=IOBuffer(), interrupt=ev).status == 200
+                end
+                @test !ev.set
+                # no waiter is left behind on an event that is never set
+                @test isempty(ev.notify.waitq)
+            end
+            @testset "shared by concurrent requests" begin
+                ev = Base.Event()
+                slow = @async request("$server/delay/10"; output=IOBuffer(), interrupt=ev,
+                                      throw=false)
+                sleep(0.5)
+                @test request("$server/get"; output=IOBuffer(), interrupt=ev).status == 200
+                sleep(0.5)
+                @test !istaskdone(slow)
+                notify(ev)
+                @test timedwait(() -> istaskdone(slow), 10) == :ok
+                @test fetch(slow) isa RequestError
+            end
+            @testset "autoreset" begin
+                ev = Base.Event(true)
+                @test request("$server/get"; output=IOBuffer(), interrupt=ev).status == 200
+                slow = @async request("$server/delay/2"; output=IOBuffer(), interrupt=ev, throw=false)
+                sleep(0.5)
+                notify(ev)
+                @test fetch(slow) isa RequestError
+                # the signal was taken by the request it interrupted
+                @test !ev.set
+                @test request("$server/get"; output=IOBuffer(), interrupt=ev).status == 200
+            end
+        end
+
         @testset "failing output" begin
             # when one of the request's tasks fails, the others are woken up
             easy = Ref{Curl.Easy}()
