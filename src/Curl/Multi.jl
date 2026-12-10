@@ -84,8 +84,7 @@ end
 function add_handle(multi::Multi, easy::Easy)
     # an easy can only be on one multi; leave it and its request alone
     easy.attached && return CURLM_ADDED_ALREADY
-    # Not under the lock: permits are released under it. A caller already inside a
-    # libcurl callback holds the lock, though, and can block here if all are in use.
+    # not under the lock: permits are released under it
     connect_semaphore_acquire(easy)
     lock(multi.lock) do
         # waiting for the lock can be cancelled, but once libcurl may have the
