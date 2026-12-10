@@ -1131,7 +1131,10 @@ end
 
     @__MODULE__() == Main && @testset "ftp download" begin
         url = "ftp://ftp.gnu.org/gnu/auctex/auctex-13.3.tar.gz"
-        file = Downloads.download(url)
+        # ftp.gnu.org now and then times out or refuses a CI runner's data connection
+        # ("425 Security: Bad IP connecting" when it arrives from another NAT address)
+        file = retry(Downloads.download; delays = [5, 15],
+                     check = (_, err) -> err isa RequestError)(url)
         @test isfile(file)
         @test filesize(file) == 1695608
         head = String(read!(open(file), Vector{UInt8}(undef, 16)))
