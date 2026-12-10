@@ -14,6 +14,7 @@ mutable struct Easy
     multi    :: Any # the Multi this handle was added to (Multi is defined below)
     finished :: Bool
     attached :: Bool
+    reading  :: Bool # upload_data is in eof(input)
 end
 
 const EMPTY_BYTE_VECTOR = UInt8[]
@@ -33,6 +34,7 @@ function Easy()
         nothing,
         false,
         nothing,
+        false,
         false,
         false,
     )
@@ -401,7 +403,27 @@ end
 function upload_data(easy::Easy, input::IO)
     multi = easy.multi::Multi
     while true
-        data = eof(input) ? nothing : readavailable(input)
+        @lock multi.lock begin
+            easy.input === nothing && return
+            easy.reading = true
+        end
+        done = try
+            eof(input)
+        catch
+            @lock multi.lock begin
+                easy.reading = false
+                # once the request has ended, the input is its owner's business
+                easy.input === nothing && return
+            end
+            rethrow()
+        end
+        # the request may have ended while eof waited: leave the data to the
+        # input's owner
+        @lock multi.lock begin
+            easy.reading = false
+            easy.input === nothing && return
+        end
+        data = done ? nothing : readavailable(input)
         # Unpausing can run the multi's timer and socket callbacks. Resetting and
         # publishing under the same lock as read_callback rules out stale wakeups.
         @lock multi.lock begin
@@ -415,7 +437,6 @@ function upload_data(easy::Easy, input::IO)
             settle!(multi, CURLM_OK)
         end
         wait(easy.ready)
-        (@lock multi.lock easy.input === nothing) && return
     end
 end
 
