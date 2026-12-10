@@ -1,5 +1,6 @@
 using Test
 using ArgTools
+using Sockets
 using Downloads
 using Downloads: download
 using Downloads.Curl

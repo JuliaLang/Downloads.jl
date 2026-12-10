@@ -150,6 +150,11 @@ function __init__()
             multi isa Multi && timedwait(() -> trylock(multi.lock), 2.0) === :ok || continue
             try done!(multi) finally unlock(multi.lock) end
         end
+        # Wait for woken tasks, bounded in case one is stuck (see `BACKGROUND_TASKS`).
+        tasks = @lock BACKGROUND_TASKS_LOCK begin
+            splice!(BACKGROUND_TASKS, eachindex(BACKGROUND_TASKS))
+        end
+        timedwait(() -> all(istaskdone, tasks), 2.0)
     end
 end
 

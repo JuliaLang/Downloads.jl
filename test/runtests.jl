@@ -581,6 +581,55 @@ end
         end
     end
 
+    @testset "upload handoff" begin
+        # libcurl can ask for data before the upload task has any to give, and
+        # that request must not count as consuming the first piece of input
+        input = Base.BufferStream()
+        writer = @async begin
+            sleep(1)
+            write(input, "Hello, world!")
+            close(input)
+        end
+        resp, json = request_json("$server/put"; input, method="PUT")
+        wait(writer)
+        @test json["data"] == "Hello, world!"
+
+        # the same, deterministically, by calling the read callback by hand
+        Curl.with_handle(Curl.Easy()) do easy
+            easy.multi = Curl.Multi() # upload_data takes the lock of the easy's multi
+            buf = zeros(UInt8, 16)
+            read_callback() = GC.@preserve buf easy Curl.read_callback(
+                Ptr{Cchar}(pointer(buf)), Csize_t(1), Csize_t(length(buf)),
+                pointer_from_objref(easy))
+            @test read_callback() == Curl.CURL_READFUNC_PAUSE
+            upload = @async upload_data(easy, IOBuffer("abc"))
+            timedwait(() -> easy.input !== Curl.EMPTY_BYTE_VECTOR, 5)
+            @test easy.input == codeunits("abc")
+            @test read_callback() == 3
+            @test String(buf[1:3]) == "abc"
+            @test read_callback() == Curl.CURL_READFUNC_PAUSE
+            timedwait(() -> easy.input === nothing, 5)
+            @test read_callback() == 0
+            @test timedwait(() -> istaskdone(upload), 5) === :ok
+            istaskdone(upload) && wait(upload)
+        end
+    end
+
+    @testset "threaded uploads" begin
+        script = joinpath(@__DIR__, "threaded_uploads.jl")
+        cmd = `$(Base.julia_cmd()) --threads=4 --project=$(Base.active_project()) $script`
+        output = Pipe()
+        proc = run(pipeline(cmd, stdout=output, stderr=output), wait=false)
+        close(output.in)
+        log = @async read(output, String)
+        # a regression typically hangs the downloader; fail instead of stalling CI
+        exited = timedwait(() -> process_exited(proc), 120) === :ok
+        exited || kill(proc, Base.SIGKILL)
+        @test exited
+        @test success(proc)
+        @test first(fetch(log), 1000) == "ok\n"
+    end
+
     @testset "request API" begin
         @testset "basic request usage" begin
             for status in [200, 400, 404]
@@ -662,6 +711,36 @@ end
             timedwait(()->istaskdone(download_task), 5.0)
             @test istaskdone(download_task)
             @test download_task.result isa RequestError
+
+            # uploads to a server that doesn't read: the upload task waits for
+            # input, or for libcurl to take the data it has
+            listener = listen(Sockets.localhost, 0)
+            port = getsockname(listener)[2]
+            clients = TCPSocket[]
+            @async try
+                while true
+                    push!(clients, accept(listener))
+                end
+            catch
+            end
+            try
+                for body in (UInt8[], zeros(UInt8, 32 * 1024^2))
+                    input = Base.BufferStream()
+                    write(input, body)
+                    interrupt = Base.Event()
+                    nclients = length(clients)
+                    request_task = @async request("http://127.0.0.1:$port";
+                        method="PUT", input, interrupt, throw=false)
+                    @test timedwait(() -> length(clients) > nclients, 10) === :ok
+                    @test !istaskdone(request_task)
+                    notify(interrupt)
+                    @test timedwait(() -> istaskdone(request_task), 10) === :ok
+                    istaskdone(request_task) && @test fetch(request_task) isa RequestError
+                end
+            finally
+                close(listener)
+                foreach(close, clients)
+            end
         end
 
         @testset "progress" begin
