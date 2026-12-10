@@ -43,6 +43,8 @@ end
     @testset "libcurl configuration" begin
         julia = "$(VERSION.major).$(VERSION.minor)"
         @test Curl.USER_AGENT == "curl/$(Curl.CURL_VERSION) julia/$julia"
+        @test Curl.LIBCURL_VERSION_NUM[] ==
+            unsafe_load(Curl.curl_version_info(Curl.CURLVERSION_NOW)).version_num
         if Sys.iswindows()
             @test Curl.SYSTEM_SSL
         elseif Sys.isapple()
@@ -759,6 +761,32 @@ end
         Downloads.download("$server/drip"; downloader=dl)
         @test timedwait(() -> dl.multi.handle == C_NULL, 10) == :ok
         @test request("$server/get"; output=IOBuffer(), downloader=dl).status == 200
+    end
+
+    @testset "grace period with transfers" begin
+        dl = Downloader(grace=2)
+        easy = Curl.Easy()
+        @test request("$server/get"; output=IOBuffer(), downloader=dl).status == 200
+        multi = dl.multi
+        grace = multi.timer
+        @test grace !== nothing
+        # stand in for an add that didn't replace the grace timer
+        lock(multi.lock) do
+            Base.preserve_handle(multi)
+            push!(multi.easies, easy)
+        end
+        try
+            @test timedwait(() -> @lock(multi.lock, multi.timer !== grace), 5) == :ok
+            @test multi.handle != C_NULL
+        finally
+            lock(multi.lock) do
+                # closing the multi would already have dropped the stand-in
+                isempty(multi.easies) && return
+                empty!(multi.easies)
+                Base.unpreserve_handle(multi)
+            end
+        end
+        Curl.done!(easy)
     end
 
     @testset "unwatchable socket" begin
