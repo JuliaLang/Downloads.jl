@@ -67,8 +67,15 @@ end
 
 const CONNECT_SEMAPHORE = Base.Semaphore(16) # empirically chosen (ie guessed)
 
+# task-local storage key, set while a debug callback runs
+const IN_DEBUG_CALLBACK = :downloads_in_debug_callback
+
 function connect_semaphore_acquire(easy::Easy)
     @assert !easy.consem
+    # A debug callback runs inside libcurl, holding the lock of a multi whose transfers
+    # can only give back their permits under that lock. Waiting for a permit there
+    # could deadlock, so a request made from it goes without one.
+    get(task_local_storage(), IN_DEBUG_CALLBACK, false) && return
     Base.acquire(CONNECT_SEMAPHORE)
     easy.consem = true
     return
@@ -540,7 +547,9 @@ function debug_callback(
     try
         easy = unsafe_pointer_to_objref(easy_p)::Easy
         @assert easy.handle == handle
-        easy.debug(info_type(type), unsafe_string(data, size))
+        task_local_storage(IN_DEBUG_CALLBACK, true) do
+            easy.debug(info_type(type), unsafe_string(data, size))
+        end
         return 0
     catch err
         @async @error("debug_callback: unexpected error", err=err, maxlog=1_000)
