@@ -930,6 +930,88 @@ end
         end
     end
 
+    @testset "request from a libcurl callback" begin
+        # libcurl refuses to add a handle from inside one of its callbacks
+        dl = Downloader()
+        for throw in (false, true)
+            nested = Ref{Any}(nothing)
+            debug = (type, message) -> if nested[] === nothing
+                nested[] = try
+                    :returned => request("$server/get"; output=IOBuffer(), downloader=dl, throw)
+                catch err
+                    :thrown => err
+                end
+            end
+            outer = Base.CoreLogging.with_logger(Test.TestLogger()) do
+                @async request("$server/get"; output=IOBuffer(), downloader=dl, debug)
+            end
+            @test timedwait(() -> istaskdone(outer), 30) == :ok
+            istaskdone(outer) || continue
+            @test fetch(outer).status == 200
+            how, err = nested[]
+            @test how == (throw ? :thrown : :returned)
+            @test err isa RequestError && err.code == Curl.CURLE_RECURSIVE_API_CALL
+        end
+        @test isempty(dl.multi.easies)
+        @test timedwait(() -> Curl.CONNECT_SEMAPHORE.curr_cnt == 0, 10) == :ok
+    end
+
+    @testset "handle bookkeeping" begin
+        logger = Test.TestLogger()
+        Base.CoreLogging.with_logger(logger) do
+            # a failed remove leaves the easy attached, so it must not be freed
+            multi, other = Curl.Multi(), Curl.Multi()
+            easy = Curl.Easy()
+            Curl.set_url(easy, "$server/delay/1")
+            @test Curl.add_handle(multi, easy) == Curl.CURLM_OK
+            lock(() -> Curl.init!(other), other.lock)
+            @test Curl.remove_handle(other, easy) == Curl.CURLM_BAD_EASY_HANDLE
+            @test easy.attached && easy in multi.easies && !easy.consem
+            # adding an attached easy elsewhere leaves it and its request alone
+            @test Curl.add_handle(other, easy) == Curl.CURLM_ADDED_ALREADY
+            @test easy.multi === multi && !easy.finished && isempty(other.easies)
+            # a failed add ends the request and gives the permit back
+            failed = Curl.Easy()
+            handle, failed.handle = failed.handle, C_NULL
+            @test Curl.add_handle(other, failed) == Curl.CURLM_BAD_EASY_HANDLE
+            @test failed.finished && failed.code == Curl.CURLE_FAILED_INIT && !failed.consem
+            @test isempty(other.easies)
+            failed.handle = handle
+            Curl.done!(failed)
+            Curl.done!(easy)
+            @test easy.handle != C_NULL
+            @test Curl.remove_handle(multi, easy) == Curl.CURLM_OK
+            @test !easy.attached && isempty(multi.easies)
+            Curl.done!(easy)
+            @test easy.handle == C_NULL
+
+            # closing the multi detaches its easies, including completed ones
+            easies = [Curl.Easy() for _ in 1:2]
+            for easy in easies
+                Curl.set_url(easy, "file://$(abspath(@__FILE__))")
+                @test Curl.add_handle(multi, easy) == Curl.CURLM_OK
+            end
+            @test timedwait(() -> all(e -> e.code != typemax(Curl.CURLcode), easies), 10) == :ok
+            lock(() -> Curl.done!(multi), multi.lock)
+            @test isempty(multi.easies)
+            for easy in easies
+                @test !easy.attached && !easy.consem
+                @test Curl.remove_handle(multi, easy) == Curl.CURLM_OK
+                # libcurl would refuse this if the easy still pointed at the old multi
+                @test Curl.add_handle(other, easy) == Curl.CURLM_OK
+                @test Curl.remove_handle(other, easy) == Curl.CURLM_OK
+                Curl.done!(easy)
+                @test easy.handle == C_NULL
+            end
+            Curl.done!(other)
+        end
+        @test timedwait(10) do
+            count(rec -> contains(string(rec.message), "curl_multi_remove_handle"),
+                logger.logs) == 1
+        end == :ok
+        @test timedwait(() -> Curl.CONNECT_SEMAPHORE.curr_cnt == 0, 10) == :ok
+    end
+
     @testset "exit waits for multi lock" begin
         script = """
         using Downloads, Downloads.Curl

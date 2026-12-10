@@ -13,6 +13,7 @@ mutable struct Easy
     consem   :: Bool
     multi    :: Any # the Multi this handle was added to (Multi is defined below)
     finished :: Bool
+    attached :: Bool
 end
 
 const EMPTY_BYTE_VECTOR = UInt8[]
@@ -33,6 +34,7 @@ function Easy()
         false,
         nothing,
         false,
+        false,
     )
     finalizer(done!, easy)
     add_callbacks(easy)
@@ -42,6 +44,9 @@ end
 
 function done!(easy::Easy)
     connect_semaphore_release(easy)
+    # after a failed removal libcurl may still use this handle; a later successful
+    # removal makes it safe to free
+    easy.attached && return
     easy.handle == C_NULL && return
     curl_easy_cleanup(easy.handle)
     curl_slist_free_all(easy.req_hdrs)
