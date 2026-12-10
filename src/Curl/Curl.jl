@@ -167,10 +167,12 @@ end
 function with_handle(f, handle::Union{Multi, Easy})
     try f(handle)
     finally
-        if handle isa Multi
-            @lock handle.lock Curl.done!(handle)
-        else
-            Curl.done!(handle)
+        shielded() do
+            if handle isa Multi
+                @lock handle.lock Curl.done!(handle)
+            else
+                Curl.done!(handle)
+            end
         end
     end
 end

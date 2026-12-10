@@ -88,21 +88,25 @@ function add_handle(multi::Multi, easy::Easy)
     # libcurl callback holds the lock, though, and can block here if all are in use.
     connect_semaphore_acquire(easy)
     lock(multi.lock) do
-        easy.multi = multi
-        init!(multi)
-        code = @check curl_multi_add_handle(multi.handle, easy.handle)
-        if code == CURLM_OK
-            isempty(multi.easies) && preserve_handle(multi)
-            push!(multi.easies, easy)
-            easy.attached = true
+        # waiting for the lock can be cancelled, but once libcurl may have the
+        # handle, the bookkeeping must follow
+        shielded() do
+            easy.multi = multi
+            init!(multi)
+            code = @check curl_multi_add_handle(multi.handle, easy.handle)
+            if code == CURLM_OK
+                isempty(multi.easies) && preserve_handle(multi)
+                push!(multi.easies, easy)
+                easy.attached = true
+            end
+            # a recursive call did nothing; whoever made the outer call settles the multi
+            code == CURLM_RECURSIVE_API_CALL || settle!(multi, code)
+            if code != CURLM_OK
+                connect_semaphore_release(easy)
+                finish!(easy, request_code(code))
+            end
+            return code
         end
-        # a recursive call did nothing; whoever made the outer call settles the multi
-        code == CURLM_RECURSIVE_API_CALL || settle!(multi, code)
-        if code != CURLM_OK
-            connect_semaphore_release(easy)
-            finish!(easy, request_code(code))
-        end
-        return code
     end
 end
 
@@ -131,7 +135,8 @@ end
 # from the task itself, since an `errormonitor` task would not be waited for.
 function start_timer(cb, timeout::Real)
     timer = Timer(timeout)
-    task = Task() do
+    # as with `Timer(cb)`, the timer must outlive the scope that happens to start it
+    task = shielded(() -> Task() do
         # Like `Timer(cb)`, return quietly if the timer is closed before it fires: libcurl
         # replaces its timer all the time, and `wait` would throw an EOFError each time,
         # whose backtrace can deadlock with the JIT on 32-bit Windows
@@ -143,7 +148,7 @@ function start_timer(cb, timeout::Real)
             write(stderr, "Error in Timer:\n")
             showerror(stderr, err, catch_backtrace())
         end
-    end
+    end)
     task.sticky = current_task().sticky
     track_task(task)
     schedule(task)
@@ -359,7 +364,10 @@ function socket_callback(
                     close(watcher)
                 else
                     watching = true
-                    task = @async while watcher.readable || watcher.writable # isopen(watcher)
+                    # a request can create this watcher when it resumes an upload,
+                    # and the watcher must outlive that request's scope to serve
+                    # the other transfers on the socket
+                    task = shielded(() -> @async while watcher.readable || watcher.writable # isopen(watcher)
                         events = try
                             wait(watcher)
                         catch err
@@ -374,7 +382,7 @@ function socket_callback(
                             watcher.readable || watcher.writable || return # !isopen
                             do_multi(multi, sock, flags)
                         end
-                    end
+                    end)
                     errormonitor(task)
                     track_task(task)
                 end
@@ -383,10 +391,10 @@ function socket_callback(
                 # Returning -1 would disable the whole multi. Let libcurl check the socket
                 # after the callback returns. Its number may have been reused by then, and
                 # a bare CURL_CSELECT_ERR fails the transfer on libcurl 8.7.1.
-                task = @async lock(multi.lock) do
+                task = shielded(() -> @async lock(multi.lock) do
                     multi.handle == C_NULL && return
                     do_multi(multi, sock, 0)
-                end
+                end)
                 errormonitor(task)
                 track_task(task)
             end
