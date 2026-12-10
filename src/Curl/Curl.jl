@@ -138,13 +138,32 @@ end
 # with a different version on the library path (#313).
 const LIBCURL_VERSION_NUM = Ref{Cuint}(0)
 
+# libcurl is initialized when the first handle is created rather than in `__init__`, so
+# that loading Downloads from its package image doesn't load libcurl and its dependencies
+# (#302). Images store Ptr fields as C_NULL, so every process initializes its own libcurl,
+# even one that skips `__init__` (a sysimage build).
+mutable struct CurlState
+    @atomic version_info::Ptr{Cvoid}
+end
+const CURL_STATE = CurlState(C_NULL)
+const CURL_INIT_LOCK = ReentrantLock()
+
+function curl_init()
+    (@atomic :acquire CURL_STATE.version_info) == C_NULL || return
+    @lock CURL_INIT_LOCK begin
+        (@atomic :acquire CURL_STATE.version_info) == C_NULL || return
+        @check curl_global_init(CURL_GLOBAL_ALL)
+        info = curl_version_info(CURLVERSION_NOW)
+        LIBCURL_VERSION_NUM[] = unsafe_load(info).version_num
+        @atomic :release CURL_STATE.version_info = Ptr{Cvoid}(info)
+    end
+    return
+end
+
 include("Easy.jl")
 include("Multi.jl")
 
 function __init__()
-    @check curl_global_init(CURL_GLOBAL_ALL)
-    LIBCURL_VERSION_NUM[] = unsafe_load(curl_version_info(CURLVERSION_NOW)).version_num
-
     # Close any Multis and their timers at exit that haven't been finalized by then.
     # Tasks on other threads may still be driving a Multi, so take its lock,
     # but skip a Multi whose lock stays held rather than hang exit.

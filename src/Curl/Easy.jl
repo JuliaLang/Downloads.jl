@@ -26,6 +26,7 @@ const EMPTY_BYTE_VECTOR = UInt8[]
 const OUTPUT_LIMIT = 16 * 2^20
 
 function Easy()
+    curl_init()
     easy = Easy(
         curl_easy_init(),
         EMPTY_BYTE_VECTOR,

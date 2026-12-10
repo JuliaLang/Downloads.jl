@@ -17,6 +17,7 @@ end
 
 function init!(multi::Multi)
     multi.handle != C_NULL && return
+    curl_init()
     multi.handle = curl_multi_init()
     add_callbacks(multi)
     set_defaults(multi)
