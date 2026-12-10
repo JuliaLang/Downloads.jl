@@ -180,20 +180,29 @@ function remove_handle(multi::Multi, easy::Easy)
             # writing the package image (later versions run the exit hook first)
             if multi.grace <= 0 || generating_output()
                 done!(multi)
-            elseif 0 < multi.grace < typemax(multi.grace)
-                multi.timer = start_timer(multi.grace/1000) do timer
-                    lock(multi.lock) do
-                        multi.timer === timer || return
-                        multi.timer = nothing
-                        # an add replaces this timer with the timeout libcurl requests;
-                        # should that request be missing, drive the new transfers
-                        isempty(multi.easies) ? done!(multi) : do_multi(multi)
-                    end
-                end
+            else
+                start_grace!(multi)
             end
         end
         return code
     end
+end
+
+# Close the idle multi after the grace period. libcurl can still request timers for
+# connections it shuts down, which replace this one; they re-arm it when done.
+function start_grace!(multi::Multi)
+    Base.assert_havelock(multi.lock)
+    multi.handle != C_NULL && 0 < multi.grace < typemax(multi.grace) || return
+    multi.timer = start_timer(multi.grace/1000) do timer
+        lock(multi.lock) do
+            multi.timer === timer || return
+            multi.timer = nothing
+            # an add replaces this timer with the timeout libcurl requests;
+            # should that request be missing, drive the new transfers
+            isempty(multi.easies) ? done!(multi) : do_multi(multi)
+        end
+    end
+    return
 end
 
 # End the request and detach its handle, in one critical section so that no callback
@@ -300,12 +309,16 @@ function apply_timeout!(multi::Multi)
     timeout === nothing && return
     multi.timeout = nothing
     stoptimer!(multi)
-    timeout >= 0 || return
+    if timeout < 0
+        isempty(multi.easies) && start_grace!(multi)
+        return
+    end
     multi.timer = start_timer(timeout/1000) do timer
         lock(multi.lock) do
             multi.timer === timer || return
             multi.timer = nothing
             do_multi(multi)
+            multi.timer === nothing && isempty(multi.easies) && start_grace!(multi)
         end
     end
     return
