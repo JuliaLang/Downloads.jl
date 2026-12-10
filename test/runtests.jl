@@ -1034,6 +1034,24 @@ end
         Curl.done!(easy)
     end
 
+    @testset "grace period after an idle timer request" begin
+        # libcurl 8.22 can set or clear its timer during the grace period, e.g. for a
+        # connection that is still shutting down; the multi must still be closed
+        for timeout in (50, -1)
+            dl = Downloader(grace=1)
+            @test request("$server/get"; output=IOBuffer(), downloader=dl).status == 200
+            multi = dl.multi
+            lock(multi.lock) do
+                grace = multi.timer
+                @test multi.handle != C_NULL && isempty(multi.easies) && grace !== nothing
+                multi.timeout = timeout
+                Curl.apply_timeout!(multi)
+                @test multi.timer !== nothing && multi.timer !== grace
+            end
+            @test timedwait(() -> @lock(multi.lock, multi.handle == C_NULL), 10) == :ok
+        end
+    end
+
     @testset "unwatchable socket" begin
         if Sys.iswindows()
             @test_skip "uses POSIX file descriptors"
