@@ -192,6 +192,13 @@ function with_delay_server(f)
     end
 end
 
+# Julia with the environment of these tests. Julia's own `make test` has no active
+# project: it finds Downloads through `JULIA_LOAD_PATH`, which a subprocess inherits.
+function julia_cmd()
+    project = Base.active_project()
+    project === nothing ? Base.julia_cmd() : `$(Base.julia_cmd()) --project=$project`
+end
+
 # Run `f` in a task and give up on it after `timeout` seconds, so that a hang
 # fails the test instead of stalling the suite.
 function within(f, timeout::Real = 20)
