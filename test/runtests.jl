@@ -481,6 +481,37 @@ end
         end
     end
 
+    @testset "per-request easy hook" begin
+        url = "$server/get"
+        calls = Symbol[]
+        downloader = Downloader()
+        downloader.easy_hook = (easy, info) -> push!(calls, :downloader)
+        hook = easy -> push!(calls, :request)
+        @test request(url; downloader, easy_hook = hook).status == 200
+        @test calls == [:downloader, :request]
+        empty!(calls)
+        @test request(url; downloader).status == 200
+        @test calls == [:downloader]
+        empty!(calls)
+        @test !isempty(take!(download(url, IOBuffer(); downloader, easy_hook = hook)))
+        @test calls == [:downloader, :request]
+
+        # the options apply to that request only
+        noredir = easy -> Curl.setopt(easy, Curl.CURLOPT_FOLLOWLOCATION, false)
+        redirect = "$server/redirect-to?url=$(url_escape(url))"
+        @test request(redirect; downloader, easy_hook = noredir).status == 302
+        @test request(redirect; downloader).status == 200
+
+        # a throwing hook fails the request before it is added, holding nothing;
+        # more failures than there are connect permits, then a working request
+        for _ in 1:2*Curl.CONNECT_SEMAPHORE.sem_size
+            @test_throws ErrorException("boom") request(url; downloader,
+                output = IOBuffer(), easy_hook = easy -> error("boom"))
+        end
+        @test isempty(downloader.multi.easies)
+        @test request(url; downloader).status == 200
+    end
+
     @testset "netrc support" begin
         user = "gVvkQiHN62"
         passwd = "dlctfSMTno8n"

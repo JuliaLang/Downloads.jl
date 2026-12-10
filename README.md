@@ -34,6 +34,7 @@ download(url, [ output = tempname() ];
     [ verbose = false, ]
     [ debug = <none>, ]
     [ downloader = <default>, ]
+    [ easy_hook = <none>, ]
 ) -> output
 ```
 - `url        :: AbstractString`
@@ -45,6 +46,7 @@ download(url, [ output = tempname() ];
 - `verbose    :: Bool`
 - `debug      :: (type, message) --> Any`
 - `downloader :: Downloader`
+- `easy_hook  :: (easy::Curl.Easy) --> Any`
 
 Download a file from the given url, saving it to `output` or if not specified, a
 temporary path. The `output` can also be an `IO` handle, in which case the body
@@ -98,6 +100,7 @@ request(url;
     [ throw = true, ]
     [ downloader = <default>, ]
     [ interrupt = <none>, ]
+    [ easy_hook = <none>, ]
 ) -> Union{Response, RequestError}
 ```
 - `url        :: AbstractString`
@@ -112,6 +115,7 @@ request(url;
 - `throw      :: Bool`
 - `downloader :: Downloader`
 - `interrupt  :: Base.Event`
+- `easy_hook  :: (easy::Curl.Easy) --> Any`
 
 Make a request to the given url, returning a `Response` object capturing the
 status, headers and other information about the response. The body of the
@@ -262,5 +266,8 @@ download(url)
 Every new `Downloader` copies `Downloads.EASY_HOOK[]`. If the default downloader
 already exists, call `Downloads.default_downloader!()` after setting the hook, so
 that the next request creates a default downloader with it.
+
+For a single request, pass the options as `download(url; easy_hook = easy -> ...)`
+instead; this hook runs after the downloader's.
 
 There is no difference between usage on Windows, MacOS, and Linux.
