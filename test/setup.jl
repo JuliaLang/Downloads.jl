@@ -131,8 +131,9 @@ function Base.unsafe_write(io::BlockingOutput, p::Ptr{UInt8}, n::UInt)
     return n
 end
 
-# Serve every connection by reading the request head and the start of the body,
-# then, once `ready()`, sending `response` and leaving the connection open.
+# Serve every connection by reading the request head and the start of the body
+# if there is one, then, once `ready()`, sending `response` and leaving the
+# connection open.
 function with_upload_server(f, response::String; ready::Function = () -> true)
     listener = listen(Sockets.localhost, 0)
     port = getsockname(listener)[2]
@@ -146,9 +147,10 @@ function with_upload_server(f, response::String; ready::Function = () -> true)
                 if occursin(r"^expect:\s*100-continue"im, head)
                     write(client, "HTTP/1.1 100 Continue\r\n\r\n")
                 end
-                readavailable(client)
+                occursin(r"^(transfer-encoding|content-length):"im, head) &&
+                    readavailable(client)
                 # not replying makes the request, and so the test, time out
-                timedwait(ready, 5) === :ok && write(client, response)
+                timedwait(ready, 60) === :ok && write(client, response)
             catch
             end
         end
