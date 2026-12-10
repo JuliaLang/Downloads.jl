@@ -433,7 +433,8 @@ function perform_request!(
     easy_hook(downloader, easy, info)
 
     # do the request
-    add_handle(downloader.multi, easy)
+    add_handle(downloader.multi, easy) == Curl.CURLM_OK ||
+        return set_response!(response, easy, url, throw)
     interrupt_task = if interrupt !== nothing
         @async begin
             wait(interrupt)
@@ -472,7 +473,16 @@ function perform_request!(
         end
     end
 
-    # return the response or throw an error
+    set_response!(response, easy, url, throw)
+end
+
+# set the response or error for a completed transfer or a failed add, throwing if asked
+function set_response!(
+    response :: Ref{Union{Response, RequestError}},
+    easy     :: Easy,
+    url      :: AbstractString,
+    throw    :: Bool,
+)
     response[] = Response(get_response_info(easy)...)
     easy.code == Curl.CURLE_OK && return nothing
     message = get_curl_errstr(easy)
