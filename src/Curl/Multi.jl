@@ -124,7 +124,7 @@ const BACKGROUND_TASKS_LOCK = Threads.SpinLock()
 function track_task(task::Task)
     # a package image can't hold tasks, and on Julia 1.10 it is written before the exit
     # hook runs
-    ccall(:jl_generating_output, Cint, ()) == 0 || return
+    generating_output() && return
     @lock BACKGROUND_TASKS_LOCK begin
         filter!(!istaskdone, BACKGROUND_TASKS)
         push!(BACKGROUND_TASKS, task)
@@ -177,7 +177,9 @@ function remove_handle(multi::Multi, easy::Easy)
             # with no transfers left, the next add will request a fresh timeout
             multi.timeout = nothing
             stoptimer!(multi)
-            if multi.grace <= 0
+            # no grace period while precompiling: Julia 1.10 waits for the timer before
+            # writing the package image (later versions run the exit hook first)
+            if multi.grace <= 0 || generating_output()
                 done!(multi)
             elseif 0 < multi.grace < typemax(multi.grace)
                 multi.timer = start_timer(multi.grace/1000) do timer
