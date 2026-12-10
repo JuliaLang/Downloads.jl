@@ -1082,7 +1082,7 @@ end
             for outer url in urls
                 resp = request(url; downloader, throw=false)
                 @test resp isa Response
-                @test resp.status == 200
+                resp isa Response && @test resp.status == 200
             end
             # default easy hook
             Downloads.EASY_HOOK[] = easy_hook
@@ -1090,7 +1090,7 @@ end
             for outer url in urls
                 resp = request(url, throw=false)
                 @test resp isa Response
-                @test resp.status == 200
+                resp isa Response && @test resp.status == 200
             end
             Downloads.DOWNLOADER[] = nothing
             Downloads.EASY_HOOK[] = nothing
@@ -1102,7 +1102,7 @@ end
         @testset "SSL no verify override" for url in urls
             resp = request(url, throw=false)
             @test resp isa Response
-            @test resp.status == 200
+            resp isa Response && @test resp.status == 200
         end
         delete!(ENV, "JULIA_SSL_NO_VERIFY_HOSTS")
     end
@@ -1112,12 +1112,12 @@ end
         # secure verified host request
         resp = request(url, throw=false, downloader=Downloader())
         @test resp isa Response
-        @test resp.status == 200
+        resp isa Response && @test resp.status == 200
         # insecure unverified host request
         ENV["JULIA_SSL_NO_VERIFY_HOSTS"] = "**"
         resp = request(url, throw=false, downloader=Downloader())
         @test resp isa Response
-        @test resp.status == 200
+        resp isa Response && @test resp.status == 200
     end
 
     if save_env !== nothing
