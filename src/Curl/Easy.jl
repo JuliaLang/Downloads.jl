@@ -348,9 +348,14 @@ function prereq_callback(
     conn_remote_port :: Cint,
     conn_local_port  :: Cint,
 )::Cint
-    easy = unsafe_pointer_to_objref(easy_p)::Easy
-    connect_semaphore_release(easy)
-    return 0
+    try
+        easy = unsafe_pointer_to_objref(easy_p)::Easy
+        connect_semaphore_release(easy)
+        return 0 # CURL_PREREQFUNC_OK
+    catch err
+        @async @error("prereq_callback: unexpected error", err=err, maxlog=1_000)
+        return 1 # CURL_PREREQFUNC_ABORT
+    end
 end
 
 function header_callback(
@@ -398,6 +403,7 @@ function upload_data(easy::Easy, input::IO)
             reset(easy.ready)
             easy.input = data
             curl_easy_pause(easy.handle, Curl.CURLPAUSE_CONT)
+            apply_timeout!(multi)
         end
         wait(easy.ready)
         (@lock multi.lock easy.input === nothing) && return
