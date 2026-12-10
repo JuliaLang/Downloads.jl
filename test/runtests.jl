@@ -561,6 +561,7 @@ end
                 @test_throws ArgumentError download(url, devnull, timeout = 0)
                 @test_throws RequestError download(url, devnull, timeout = 1)
                 @test_throws RequestError download(url, devnull, timeout = 0.5)
+                @test_throws RequestError download(url, devnull, timeout = 1e-4)
                 @test download(url, devnull, timeout = 100) == devnull
                 @test download(url, devnull, timeout = Inf) == devnull
             end
@@ -569,6 +570,7 @@ end
                 @test_throws ArgumentError request(url, timeout = 0)
                 @test_throws RequestError request(url, timeout = 1)
                 @test_throws RequestError request(url, timeout = 0.5)
+                @test_throws RequestError request(url, timeout = 1e-4)
                 @test request(url, timeout = 100) isa Response
                 @test request(url, timeout = Inf) isa Response
             end
@@ -577,6 +579,12 @@ end
                 @test request(url, throw = false, timeout = 0.5) isa RequestError
                 @test request(url, throw = false, timeout = 100) isa Response
                 @test request(url, throw = false, timeout = Inf) isa Response
+            end
+            @testset "out of range" begin
+                # libcurl rejects some of these when given in seconds
+                for timeout in (1e16, typemax(Clong) ÷ 1000 + 1, Float64(typemax(Clong)))
+                    @test Curl.set_timeout(Curl.Easy(), timeout) == Curl.CURLE_OK
+                end
             end
         end
 
