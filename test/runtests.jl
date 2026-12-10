@@ -1376,6 +1376,51 @@ end
         @test readchomp(cmd) == "handle alive"
     end
 
+    @testset "download while precompiling" begin
+        # Neither Downloads' own precompile workload nor a package that downloads at
+        # precompile time may leave something open that holds up the precompile process
+        # (Julia 1.10 waits for open timers) or breaks loading the package image (#224).
+        mktempdir() do dir
+            mkdir(joinpath(dir, "Downloads"))
+            for file in ("src", "Project.toml")
+                cp(joinpath(pkgdir(Downloads), file), joinpath(dir, "Downloads", file))
+            end
+            name = "DownloadsAtPrecompile"
+            mkpath(joinpath(dir, name, "src"))
+            write(joinpath(dir, name, "Project.toml"), """
+                name = "$name"
+                uuid = "0c0b4b8e-38a5-4f63-a4c8-2c1a1fe7a224"
+
+                [deps]
+                Downloads = "$(Base.PkgId(Downloads).uuid)"
+                """)
+            write(joinpath(dir, name, "src", "$name.jl"), """
+                module $name
+                using Downloads
+                const DATA = read(Downloads.download("file://" * @__FILE__), String)
+                # computed while precompiling, which must not keep the multi open
+                const CLOSED = let downloader = Downloader()
+                    Downloads.download("file://" * @__FILE__; downloader)
+                    multi = downloader.multi
+                    multi.handle == C_NULL && multi.timer === nothing
+                end
+                end
+                """)
+            script = "using $name; print(occursin(\"module\", $name.DATA) && $name.CLOSED)"
+            sep = Sys.iswindows() ? ';' : ':'
+            cmd = `$(Base.julia_cmd()) --startup-file=no --compiled-modules=yes -e $script`
+            cmd = addenv(cmd,
+                         "JULIA_LOAD_PATH" => join([dir, "@stdlib"], sep),
+                         "JULIA_DEPOT_PATH" => join([joinpath(dir, "depot"); DEPOT_PATH], sep))
+            output = IOBuffer()
+            proc = run(pipeline(ignorestatus(cmd), stdout=output, stderr=output))
+            output = String(take!(output))
+            @test success(proc)
+            @test endswith(output, "true")
+            @test !occursin(r"waiting for"i, output)
+        end
+    end
+
     @testset "Input body size" begin
         # Test mechanism to detect the body size from the request(; input) argument
         @test Downloads.arg_read_size(@__FILE__) == filesize(@__FILE__)
