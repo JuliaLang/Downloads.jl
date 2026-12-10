@@ -32,7 +32,7 @@ function Easy()
         Threads.Event(),
         nothing,
         Channel{Vector{UInt8}}(Inf),
-        Channel{NTuple{4,Int}}(Inf),
+        Channel{NTuple{4,Int}}(1),
         C_NULL,
         String[],
         typemax(CURLcode),
@@ -580,7 +580,12 @@ function progress_callback(
 )::Cint
     try
         easy = unsafe_pointer_to_objref(easy_p)::Easy
-        put!(easy.progress, (dl_total, dl_now, ul_total, ul_now))
+        # keep only the latest report, so that a slow progress callback sees
+        # current numbers instead of working through a backlog
+        @lock easy.progress begin
+            isready(easy.progress) && take!(easy.progress)
+            put!(easy.progress, (dl_total, dl_now, ul_total, ul_now))
+        end
         return 0
     catch err
         @async @error("progress_callback: unexpected error", err=err, maxlog=1_000)

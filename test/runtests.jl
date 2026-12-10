@@ -862,6 +862,29 @@ end
             end
         end
 
+        @testset "slow progress callback" begin
+            # a progress callback that can't keep up gets the latest values
+            body = rand(UInt8, 2^20)
+            with_body_server(body) do url
+                downloader = Downloader()
+                easy = Ref{Curl.Easy}()
+                downloader.easy_hook = (e, _) -> easy[] = e
+                gate = Base.Event()
+                progress = Tuple{Int,Int}[]
+                callback(total, now) = (push!(progress, (total, now)); wait(gate))
+                task = @async request(url; output = devnull, downloader, progress = callback)
+                try
+                    # the first call blocks until the transfer is over
+                    within(() -> until(() -> isassigned(easy) && easy[].finished))
+                finally
+                    notify(gate)
+                end
+                within(() -> fetch(task))
+                @test length(progress) <= 2
+                @test progress[end] == (length(body), length(body))
+            end
+        end
+
         @testset "failing task during upload" begin
             # an incomplete chunked reply, sent while the upload waits for input,
             # keeps the transfer going
