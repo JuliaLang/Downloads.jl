@@ -191,6 +191,7 @@ const DEFAULT_FILENAME = "download.txt"
         [ verbose = false, ]
         [ debug = <none>, ]
         [ downloader = <default>, ]
+        [ easy_hook = <none>, ]
     ) -> output
 
         url        :: AbstractString
@@ -202,6 +203,7 @@ const DEFAULT_FILENAME = "download.txt"
         verbose    :: Bool
         debug      :: (type, message) --> Any
         downloader :: Downloader
+        easy_hook  :: (easy::Curl.Easy) --> Any
 
 Download a file from the given url, saving it to `output` or if not specified, a
 temporary path. The `output` can also be an `IO` handle, in which case the body
@@ -257,6 +259,20 @@ downloader.easy_hook = (easy, info) -> Downloads.Curl.setopt(easy, Downloads.Cur
 
 Downloads.download("https://httpbingo.julialang.org/delay/30"; downloader)
 ```
+
+To set options for a single request without giving up the connections shared by
+a `Downloader`, pass an `easy_hook` keyword argument: a function taking the
+request's `Curl.Easy` handle. It is called after the downloader's `easy_hook`:
+
+```jl
+Downloads.download(url; easy_hook = easy -> Downloads.Curl.setopt(easy, Downloads.Curl.CURLOPT_FOLLOWLOCATION, false))
+```
+
+Both hooks run in the task making the request, before the transfer starts. They
+may set options with `Curl.setopt`, but must not set the callbacks or callback
+data, `CURLOPT_PRIVATE` or `CURLOPT_ERRORBUFFER`, which Downloads relies on, nor
+perform or free the handle. If a hook throws, the request is not made and the
+error is rethrown.
 """
 function download(
     url        :: AbstractString,
@@ -268,6 +284,7 @@ function download(
     verbose    :: Bool = false,
     debug      :: Union{Function, Nothing} = nothing,
     downloader :: Union{Downloader, Nothing} = nothing,
+    easy_hook  :: Union{Function, Nothing} = nothing,
 ) :: ArgWrite
     # only rename when output is originally empty
     try_rename = false
@@ -289,6 +306,7 @@ function download(
             verbose = verbose,
             debug = debug,
             downloader = downloader,
+            easy_hook = easy_hook,
         )
         status_ok(response[]) && return output
         throw(RequestError(url, Curl.CURLE_OK, "", response[]))
@@ -323,6 +341,7 @@ end
         [ throw = true, ]
         [ downloader = <default>, ]
         [ interrupt = <none>, ]
+        [ easy_hook = <none>, ]
     ) -> Union{Response, RequestError}
 
         url        :: AbstractString
@@ -337,6 +356,7 @@ end
         throw      :: Bool
         downloader :: Downloader
         interrupt  :: Base.Event
+        easy_hook  :: (easy::Curl.Easy) --> Any
 
 Make a request to the given url, returning a `Response` object capturing the
 status, headers and other information about the response. The body of the
@@ -372,6 +392,9 @@ On Julia 1.15 and later, cancelling the scope in which `request` runs (which is
 what a `^C` in the REPL does) cancels an active transfer, and after cleaning up
 `request` throws a `CancellationRequest`, even if `throw` is false. Requests
 outside that scope can keep using the same downloader.
+
+The `easy_hook` keyword argument sets libcurl options for this request only; see
+the extended help of `download`.
 """
 function request(
     url        :: AbstractString;
@@ -386,6 +409,7 @@ function request(
     throw      :: Bool = true,
     downloader :: Union{Downloader, Nothing} = nothing,
     interrupt  :: Union{Nothing, Base.Event} = nothing,
+    easy_hook  :: Union{Function, Nothing} = nothing,
 ) :: Union{Response, RequestError}
     if downloader === nothing
         @lock DOWNLOAD_LOCK begin
@@ -417,7 +441,7 @@ function request(
                 perform_request!(
                     response, easy, url, input, output, method, headers, timeout,
                     progress, verbose, debug, throw, downloader′, interrupt,
-                    have_input, have_output, input_size,
+                    have_input, have_output, input_size, easy_hook,
                 )
             end
         end
@@ -445,8 +469,9 @@ function perform_request!(
     have_input  :: Bool,
     have_output :: Bool,
     input_size  :: Union{Integer, Nothing},
+    request_hook :: Union{Function, Nothing},
 )
-    @nospecialize input output progress debug interrupt
+    @nospecialize input output progress debug interrupt request_hook
     # setup the request
     set_url(easy, url)
     set_timeout(easy, timeout)
@@ -479,6 +504,7 @@ function perform_request!(
     set_ca_roots(downloader, easy)
     info = (url = url, method = method, headers = headers)
     easy_hook(downloader, easy, info)
+    request_hook !== nothing && request_hook(easy)
 
     # do the request
     if add_handle(downloader.multi, easy) != Curl.CURLM_OK
