@@ -386,6 +386,7 @@ end
 # an effect. Called with the multi's lock held; makes no libcurl calls, so it
 # can run inside a libcurl callback.
 function finish!(easy::Easy, code::Union{CURLcode,Nothing} = nothing)
+    Base.assert_havelock((easy.multi::Multi).lock)
     easy.finished && return
     easy.finished = true
     code === nothing || (easy.code = code)
