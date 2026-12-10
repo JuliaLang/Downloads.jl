@@ -1239,6 +1239,41 @@ end
             @test how == (throw ? :thrown : :returned)
             @test err isa RequestError && err.code == Curl.CURLE_RECURSIVE_API_CALL
         end
+        # With every connect permit in use, the nested request must not wait for one:
+        # the transfers holding them would give them back under the lock the callback
+        # holds. The test takes 15 permits and the outer request the last one.
+        for same in (true, false)
+            outer_dl = Downloader()
+            nested_dl = same ? outer_dl : Downloader()
+            full = Ref(false)
+            nested = Ref{Any}(nothing)
+            debug = (type, message) -> if nested[] === nothing
+                full[] = Curl.CONNECT_SEMAPHORE.curr_cnt == 16
+                nested[] = request("$server/get"; downloader=nested_dl, throw=false)
+            end
+            foreach(_ -> Base.acquire(Curl.CONNECT_SEMAPHORE), 1:15)
+            outer = try
+                task = Base.CoreLogging.with_logger(Test.TestLogger()) do
+                    @async request("$server/get"; output=IOBuffer(), downloader=outer_dl, debug)
+                end
+                @test timedwait(() -> istaskdone(task), 30) == :ok
+                task
+            finally
+                foreach(_ -> Base.release(Curl.CONNECT_SEMAPHORE), 1:15)
+            end
+            # without the fix, releasing the permits ends the deadlock
+            @test timedwait(() -> istaskdone(outer), 30) == :ok
+            istaskdone(outer) || continue
+            @test full[]
+            @test fetch(outer).status == 200
+            if same
+                @test nested[] isa RequestError &&
+                    nested[].code == Curl.CURLE_RECURSIVE_API_CALL
+            else
+                @test nested[] isa Response && nested[].status == 200
+            end
+            @test isempty(outer_dl.multi.easies)
+        end
         @test isempty(dl.multi.easies)
         @test timedwait(() -> Curl.CONNECT_SEMAPHORE.curr_cnt == 0, 10) == :ok
     end
