@@ -508,11 +508,7 @@ function perform_request!(
         Curl.shielded(() -> Curl.cancel!(downloader.multi, easy))
         rethrow()
     end
-    writer = spawn() do
-        for buf in easy.output
-            write(output, buf)
-        end
-    end
+    writer = spawn(() -> Curl.download_data(easy, output))
     reporter = if progress !== nothing
         spawn() do
             for prog in easy.progress

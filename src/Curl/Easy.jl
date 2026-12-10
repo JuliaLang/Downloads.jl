@@ -15,9 +15,15 @@ mutable struct Easy
     finished :: Bool
     attached :: Bool
     reading  :: Bool # upload_data is in eof(input)
+    queued   :: Int  # bytes in `output`
+    limit    :: Int  # write_callback pauses the download while `queued` exceeds this
+    paused   :: Bool # write_callback paused the download
 end
 
 const EMPTY_BYTE_VECTOR = UInt8[]
+
+# How much received data may wait for a slow output before the download is paused
+const OUTPUT_LIMIT = 16 * 2^20
 
 function Easy()
     easy = Easy(
@@ -36,6 +42,9 @@ function Easy()
         nothing,
         false,
         false,
+        false,
+        0,
+        OUTPUT_LIMIT,
         false,
     )
     finalizer(done!, easy)
@@ -445,6 +454,44 @@ function upload_data(easy::Easy, input::IO)
     end
 end
 
+# libcurl can't pause file:// transfers. Before 8.10 (seen with 8.7.1), a paused
+# HTTP/2 stream keeps receiving data while other streams use the connection, until
+# libcurl's 64 MiB pause buffer overflows, which fails the whole connection.
+function pausable(easy::Easy)
+    get_protocol(easy) == "file" && return false
+    LIBCURL_VERSION_NUM[] >= 0x080a00 && return true
+    version = Ref{Clong}()
+    @check curl_easy_getinfo(easy.handle, CURLINFO_HTTP_VERSION, version)
+    return version[] != CURL_HTTP_VERSION_2_0
+end
+
+# write the received data to `output`, resuming the download once the queue has
+# drained to half the limit if write_callback paused it
+function download_data(easy::Easy, output::IO)
+    multi = easy.multi::Multi
+    while true
+        # deciding under the channel's lock pairs with write_callback's decision to
+        # pause, so that a pause is seen once one more chunk has been taken
+        buf, resume = @lock easy.output begin
+            next = iterate(easy.output)
+            next === nothing && return
+            buf = first(next)
+            easy.queued -= length(buf)
+            buf, easy.paused && easy.queued <= easy.limit ÷ 2
+        end
+        write(output, buf)
+        resume || continue
+        @lock multi.lock shielded() do
+            easy.paused && !easy.finished || return
+            # unpausing can call write_callback, which may pause again
+            easy.paused = false
+            code = @check curl_easy_pause(easy.handle, CURLPAUSE_CONT)
+            # don't leave the transfer paused with nobody to resume it
+            code == CURLE_OK ? settle!(multi, CURLM_OK) : cancel!(multi, easy, code)
+        end
+    end
+end
+
 function read_callback(
     data   :: Ptr{Cchar},
     size   :: Csize_t,
@@ -505,9 +552,18 @@ function write_callback(
     try
         easy = unsafe_pointer_to_objref(easy_p)::Easy
         n = size * count
-        buf = Array{UInt8}(undef, n)
-        ccall(:memcpy, Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}, Csize_t), buf, data, n)
-        put!(easy.output, buf)
+        @lock easy.output begin
+            # Pause instead of queueing without bound when the output falls behind;
+            # libcurl keeps the data until download_data resumes the transfer.
+            if easy.queued > easy.limit && pausable(easy)
+                easy.paused = true
+                return CURL_WRITEFUNC_PAUSE
+            end
+            buf = Array{UInt8}(undef, n)
+            ccall(:memcpy, Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}, Csize_t), buf, data, n)
+            put!(easy.output, buf)
+            easy.queued += n
+        end
         return n
     catch err
         @async @error("write_callback: unexpected error", err=err, maxlog=1_000)
