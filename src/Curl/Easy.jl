@@ -408,7 +408,10 @@ function upload_data(easy::Easy, input::IO)
             reset(easy.ready)
             easy.input = data
             curl_easy_pause(easy.handle, Curl.CURLPAUSE_CONT)
-            apply_timeout!(multi)
+            # The unpause's CURLcode doesn't say whether the multi failed (8.22 also
+            # reports a callback abort for an allocation failure); socket_callback
+            # records its own failure in multi.dead.
+            settle!(multi, CURLM_OK)
         end
         wait(easy.ready)
         (@lock multi.lock easy.input === nothing) && return
