@@ -113,7 +113,8 @@ end
 
     # https://github.com/JuliaLang/Downloads.jl/issues/131
     @testset "head request" begin
-        url = server * "/image/jpeg"
+        # newer httpbingo versions send no content-length for HEAD /image/jpeg (#210)
+        url = server * "/range/1024"
         output = IOBuffer()
         resp = request(url; method="HEAD", output)
         @test resp isa Response
@@ -588,15 +589,10 @@ end
     end
 
     @testset "concurrent requests" begin
-        if Sys.iswindows()
-            # Known issue https://github.com/JuliaLang/Downloads.jl/issues/227
-            # These test should be fixed on Windows and then reenabled.
-            @test_skip "concurrent requests flakey on Windows"
-        else
-            mine = Downloader()
-            for downloader in (nothing, mine)
-                have_lsof = Sys.which("lsof") !== nothing
-                count_tcp() = Base.count(x->contains("TCP",x), split(read(`lsof -p $(getpid())`, String), '\n'))
+        have_lsof = Sys.which("lsof") !== nothing
+        count_tcp() = Base.count(contains("TCP"), eachline(`lsof -p $(getpid())`))
+        with_delay_server() do server
+            for downloader in (nothing, Downloader())
                 if have_lsof
                     n_tcp = count_tcp()
                 end
@@ -610,6 +606,7 @@ end
                     end
                 end
                 @test t < 0.9*count*delay
+                # the server closes every connection, so none may be left open
                 if have_lsof
                     @test n_tcp == count_tcp()
                 end
@@ -1093,7 +1090,7 @@ end
             for outer url in urls
                 resp = request(url; downloader, throw=false)
                 @test resp isa Response
-                @test resp.status == 200
+                resp isa Response && @test resp.status == 200
             end
             # default easy hook
             Downloads.EASY_HOOK[] = easy_hook
@@ -1101,7 +1098,7 @@ end
             for outer url in urls
                 resp = request(url, throw=false)
                 @test resp isa Response
-                @test resp.status == 200
+                resp isa Response && @test resp.status == 200
             end
             Downloads.DOWNLOADER[] = nothing
             Downloads.EASY_HOOK[] = nothing
@@ -1113,7 +1110,7 @@ end
         @testset "SSL no verify override" for url in urls
             resp = request(url, throw=false)
             @test resp isa Response
-            @test resp.status == 200
+            resp isa Response && @test resp.status == 200
         end
         delete!(ENV, "JULIA_SSL_NO_VERIFY_HOSTS")
     end
@@ -1123,12 +1120,12 @@ end
         # secure verified host request
         resp = request(url, throw=false, downloader=Downloader())
         @test resp isa Response
-        @test resp.status == 200
+        resp isa Response && @test resp.status == 200
         # insecure unverified host request
         ENV["JULIA_SSL_NO_VERIFY_HOSTS"] = "**"
         resp = request(url, throw=false, downloader=Downloader())
         @test resp isa Response
-        @test resp.status == 200
+        resp isa Response && @test resp.status == 200
     end
 
     if save_env !== nothing
@@ -1139,7 +1136,10 @@ end
 
     @__MODULE__() == Main && @testset "ftp download" begin
         url = "ftp://ftp.gnu.org/gnu/auctex/auctex-13.3.tar.gz"
-        file = Downloads.download(url)
+        # ftp.gnu.org now and then times out or refuses a CI runner's data connection
+        # ("425 Security: Bad IP connecting" when it arrives from another NAT address)
+        file = retry(Downloads.download; delays = [5, 15],
+                     check = (_, err) -> err isa RequestError)(url)
         @test isfile(file)
         @test filesize(file) == 1695608
         head = String(read!(open(file), Vector{UInt8}(undef, 16)))
