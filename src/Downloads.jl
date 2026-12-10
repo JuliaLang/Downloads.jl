@@ -232,6 +232,8 @@ which have been downloaded so far. Note that `total` starts out as zero and
 remains zero until the server gives an indication of the total size of the
 download (e.g. with a `Content-Length` header), which may never happen. So a
 well-behaved progress callback should handle a total size of zero gracefully.
+A callback that can't keep up with the updates is called with the latest values,
+skipping the ones in between.
 
 If the `verbose` option is set to true, `libcurl`, which is used to implement
 the download functionality will print debugging information to `stderr`. If the
@@ -516,11 +518,7 @@ function perform_request!(
         Curl.shielded(() -> Curl.cancel!(downloader.multi, easy))
         rethrow()
     end
-    writer = spawn() do
-        for buf in easy.output
-            write(output, buf)
-        end
-    end
+    writer = spawn(() -> Curl.download_data(easy, output))
     reporter = if progress !== nothing
         spawn() do
             for prog in easy.progress

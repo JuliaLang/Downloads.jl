@@ -797,6 +797,99 @@ end
             @test !isopen(easy[].progress)
         end
 
+        @testset "slow output" begin
+            # a download pauses rather than queueing the body for an output that
+            # falls behind, and resumes as the output catches up
+            body = rand(UInt8, 8 * 2^20)
+            limit = 2^16
+            with_body_server(body) do url
+                downloader = Downloader()
+                easy = Ref{Curl.Easy}()
+                downloader.easy_hook = (e, _) -> (easy[] = e; e.limit = limit)
+                received = Ref(0)
+                progress(total, now) = (received[] = now)
+                paused() = within(() -> until(() -> isassigned(easy) && easy[].paused && !easy[].finished))
+
+                output = GatedOutput()
+                task = @async request(url; output, downloader, progress)
+                try
+                    paused()
+                    within(() -> settled(() -> received[]))
+                    @test received[] < length(body) ÷ 4
+                    @test easy[].queued <= limit + Curl.CURL_MAX_WRITE_SIZE
+                finally
+                    notify(output.gate)
+                end
+                @test within(() -> fetch(task)).status == 200
+                @test take!(output.io) == body
+
+                # an output slower than the server pauses the download repeatedly
+                output = GatedOutput(delay = 0.001)
+                notify(output.gate)
+                response = within(() -> request(url; output, downloader), 60)
+                @test response.status == 200
+                @test take!(output.io) == body
+
+                # a paused download can be interrupted
+                output = GatedOutput()
+                interrupt = Base.Event()
+                task = @async request(url; output, downloader, interrupt, throw = false)
+                try
+                    paused()
+                    notify(interrupt)
+                    within(() -> until(() -> easy[].finished))
+                finally
+                    notify(output.gate)
+                end
+                @test within(() -> fetch(task)) isa RequestError
+
+                # an output failing while the download is paused fails the request
+                output = GatedOutput(fail = true)
+                task = @async request(url; output, downloader)
+                try
+                    paused()
+                finally
+                    notify(output.gate)
+                end
+                err = within(() -> try fetch(task) catch err err end)
+                @test err isa TaskFailedException
+                @test err.task.exception.task.exception == ErrorException("output failed")
+            end
+
+            # libcurl can't pause a file:// transfer, so its output isn't bounded
+            mktemp() do path, io
+                data = rand(UInt8, 2^20)
+                write(io, data)
+                close(io)
+                downloader = Downloader()
+                downloader.easy_hook = (e, _) -> (e.limit = 2^14)
+                @test take!(download("file://$path", IOBuffer(); downloader)) == data
+            end
+        end
+
+        @testset "slow progress callback" begin
+            # a progress callback that can't keep up gets the latest values
+            body = rand(UInt8, 2^20)
+            with_body_server(body) do url
+                downloader = Downloader()
+                easy = Ref{Curl.Easy}()
+                downloader.easy_hook = (e, _) -> easy[] = e
+                gate = Base.Event()
+                progress = Tuple{Int,Int}[]
+                callback(total, now) = (push!(progress, (total, now)); wait(gate))
+                task = @async request(url; output = devnull, downloader, progress = callback)
+                try
+                    # the first call blocks until the transfer is over
+                    within(() -> until(() -> isassigned(easy) && easy[].finished))
+                finally
+                    notify(gate)
+                end
+                within(() -> fetch(task))
+                @test length(progress) <= 2
+                @test progress[end] == (length(body), length(body))
+            end
+        end
+
         @testset "failing task during upload" begin
             # an incomplete chunked reply, sent while the upload waits for input,
             # keeps the transfer going

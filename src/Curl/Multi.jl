@@ -196,15 +196,15 @@ function remove_handle(multi::Multi, easy::Easy)
     end
 end
 
-# End the request and detach its handle, in one critical section so that no callback
-# for it runs in between. Safe to call again: if the removal fails, the easy stays
-# attached and a later call retries it.
-function cancel!(multi::Multi, easy::Easy)
+# End the request, with `code` if given, and detach its handle, in one critical
+# section so that no callback for it runs in between. Safe to call again: if the
+# removal fails, the easy stays attached and a later call retries it.
+function cancel!(multi::Multi, easy::Easy, code::Union{CURLcode,Nothing} = nothing)
     lock(multi.lock) do
         try
             remove_handle(multi, easy)
         finally
-            finish!(easy)
+            finish!(easy, code)
         end
     end
 end

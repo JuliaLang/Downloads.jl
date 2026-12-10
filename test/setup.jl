@@ -188,6 +188,64 @@ function Base.unsafe_write(io::BlockingOutput, p::Ptr{UInt8}, n::UInt)
     return n
 end
 
+# An output that keeps what is written to it, and whose writes wait until `gate` is
+# set and then take `delay` seconds each. `fail` makes released writes throw.
+mutable struct GatedOutput <: IO
+    io::IOBuffer
+    gate::Base.Event
+    delay::Float64
+    fail::Bool
+end
+GatedOutput(; delay = 0.0, fail = false) = GatedOutput(IOBuffer(), Base.Event(), delay, fail)
+function Base.unsafe_write(out::GatedOutput, p::Ptr{UInt8}, n::UInt)
+    wait(out.gate)
+    out.fail && error("output failed")
+    out.delay > 0 && sleep(out.delay)
+    return unsafe_write(out.io, p, n)
+end
+
+# Serve every connection with `body`, as fast as the client takes it.
+function with_body_server(f, body::Vector{UInt8})
+    listener = listen(Sockets.localhost, 0)
+    port = getsockname(listener)[2]
+    clients = TCPSocket[]
+    @async try
+        while true
+            client = accept(listener)
+            push!(clients, client)
+            @async try
+                readuntil(client, "\r\n\r\n")
+                write(client, "HTTP/1.1 200 OK\r\nContent-Length: $(length(body))\r\n",
+                    "Connection: close\r\n\r\n")
+                write(client, body)
+            catch
+            finally
+                close(client)
+            end
+        end
+    catch
+    end
+    try
+        f("http://127.0.0.1:$port")
+    finally
+        close(listener)
+        foreach(close, clients)
+    end
+end
+
+# Wait until `f()` is true.
+until(f) = while !f() sleep(0.01) end
+
+# Wait until `f()` stops changing, and return its value.
+function settled(f; quiet::Real = 0.5)
+    value = f()
+    while true
+        sleep(quiet)
+        f() == value && return value
+        value = f()
+    end
+end
+
 # Serve every connection by reading the request head and the start of the body
 # if there is one, then, once `ready()`, sending `response` and leaving the
 # connection open.
