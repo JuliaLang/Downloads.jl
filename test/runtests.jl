@@ -588,15 +588,10 @@ end
     end
 
     @testset "concurrent requests" begin
-        if Sys.iswindows()
-            # Known issue https://github.com/JuliaLang/Downloads.jl/issues/227
-            # These test should be fixed on Windows and then reenabled.
-            @test_skip "concurrent requests flakey on Windows"
-        else
-            mine = Downloader()
-            for downloader in (nothing, mine)
-                have_lsof = Sys.which("lsof") !== nothing
-                count_tcp() = Base.count(x->contains("TCP",x), split(read(`lsof -p $(getpid())`, String), '\n'))
+        have_lsof = Sys.which("lsof") !== nothing
+        count_tcp() = Base.count(contains("TCP"), eachline(`lsof -p $(getpid())`))
+        with_delay_server() do server
+            for downloader in (nothing, Downloader())
                 if have_lsof
                     n_tcp = count_tcp()
                 end
@@ -610,6 +605,7 @@ end
                     end
                 end
                 @test t < 0.9*count*delay
+                # the server closes every connection, so none may be left open
                 if have_lsof
                     @test n_tcp == count_tcp()
                 end
