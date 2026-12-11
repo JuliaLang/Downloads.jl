@@ -1354,9 +1354,25 @@ end
                     multi = downloader.multi
                     multi.handle == C_NULL && multi.timer === nothing
                 end
+                # used after loading, and closed at exit or by the finalizer
+                const D = Downloader(grace=Inf)
+                const E = Downloader(grace=Inf)
                 end
                 """)
-            script = "using $name; print(occursin(\"module\", $name.DATA) && $name.CLOSED)"
+            # Run the exit check after every other exit hook, Downloads' included: with
+            # Downloads in the sysimage (Julia 1.10), its hook is registered first.
+            script = """
+                @lock Base._atexit_hooks_lock push!(Base.atexit_hooks,
+                    () -> print(" ", $name.D.multi.handle == C_NULL))
+                using $name
+                for downloader in ($name.D, $name.E)
+                    $name.Downloads.download("file://" * pathof($name); downloader)
+                end
+                opened = $name.D.multi.handle != C_NULL && $name.E.multi.handle != C_NULL
+                finalize($name.E.multi)
+                print(occursin("module", $name.DATA) && $name.CLOSED && opened &&
+                      $name.E.multi.handle == C_NULL)
+                """
             sep = Sys.iswindows() ? ';' : ':'
             cmd = `$(Base.julia_cmd()) --startup-file=no --compiled-modules=yes -e $script`
             cmd = addenv(cmd,
@@ -1366,7 +1382,7 @@ end
             proc = run(pipeline(ignorestatus(cmd), stdout=output, stderr=output))
             output = String(take!(output))
             @test success(proc)
-            @test endswith(output, "true")
+            @test endswith(output, "true true")
             @test !occursin(r"waiting for"i, output)
         end
     end
