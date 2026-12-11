@@ -33,6 +33,7 @@ using LibCURL: curl_off_t, libcurl
 
 # constants that LibCURL should have but doesn't
 const CURLE_PEER_FAILED_VERIFICATION = 60
+const CURLM_ABORTED_BY_CALLBACK = CURLMcode(11)
 const CURLSSLOPT_REVOKE_BEST_EFFORT = 1 << 3
 const CURLOPT_PREREQFUNCTION = 20000 + 312
 const CURLOPT_PREREQDATA = 10000 + 313
@@ -133,27 +134,46 @@ let m = match(r"^libcurl/(\d+\.\d+\.\d+)\b", CURL_VERSION_STR)
     global const USER_AGENT = "curl/$curl julia/$julia"
 end
 
+# Cleanup order depends on the loaded libcurl. The precompile cache may have been built
+# with a different version on the library path (#313).
+const LIBCURL_VERSION_NUM = Ref{Cuint}(0)
+
 include("Easy.jl")
 include("Multi.jl")
 
 function __init__()
     @check curl_global_init(CURL_GLOBAL_ALL)
+    LIBCURL_VERSION_NUM[] = unsafe_load(curl_version_info(CURLVERSION_NOW)).version_num
 
-    # Close any Multis and their timers at exit that haven't been finalized by then
+    # Close any Multis and their timers at exit that haven't been finalized by then.
+    # Tasks on other threads may still be driving a Multi, so take its lock,
+    # but skip a Multi whose lock stays held rather than hang exit.
     Base.atexit() do
         while true
             w = @lock MULTIS_LOCK (isempty(MULTIS) ? nothing : pop!(MULTIS))
             w === nothing && break
-            w = w.value
-            w isa Multi && done!(w)
+            multi = w.value
+            multi isa Multi && timedwait(() -> trylock(multi.lock), 2.0) === :ok || continue
+            try done!(multi) finally unlock(multi.lock) end
         end
+        # Wait for woken tasks, bounded in case one is stuck (see `BACKGROUND_TASKS`).
+        tasks = @lock BACKGROUND_TASKS_LOCK begin
+            splice!(BACKGROUND_TASKS, eachindex(BACKGROUND_TASKS))
+        end
+        timedwait(() -> all(istaskdone, tasks), 2.0)
     end
 end
 
 function with_handle(f, handle::Union{Multi, Easy})
     try f(handle)
     finally
-        Curl.done!(handle)
+        shielded() do
+            if handle isa Multi
+                @lock handle.lock Curl.done!(handle)
+            else
+                Curl.done!(handle)
+            end
+        end
     end
 end
 
