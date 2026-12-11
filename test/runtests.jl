@@ -113,7 +113,8 @@ end
 
     # https://github.com/JuliaLang/Downloads.jl/issues/131
     @testset "head request" begin
-        url = server * "/image/jpeg"
+        # newer httpbingo versions send no content-length for HEAD /image/jpeg (#210)
+        url = server * "/range/1024"
         output = IOBuffer()
         resp = request(url; method="HEAD", output)
         @test resp isa Response
@@ -588,15 +589,10 @@ end
     end
 
     @testset "concurrent requests" begin
-        if Sys.iswindows()
-            # Known issue https://github.com/JuliaLang/Downloads.jl/issues/227
-            # These test should be fixed on Windows and then reenabled.
-            @test_skip "concurrent requests flakey on Windows"
-        else
-            mine = Downloader()
-            for downloader in (nothing, mine)
-                have_lsof = Sys.which("lsof") !== nothing
-                count_tcp() = Base.count(x->contains("TCP",x), split(read(`lsof -p $(getpid())`, String), '\n'))
+        have_lsof = Sys.which("lsof") !== nothing
+        count_tcp() = Base.count(contains("TCP"), eachline(`lsof -p $(getpid())`))
+        with_delay_server() do server
+            for downloader in (nothing, Downloader())
                 if have_lsof
                     n_tcp = count_tcp()
                 end
@@ -610,6 +606,7 @@ end
                     end
                 end
                 @test t < 0.9*count*delay
+                # the server closes every connection, so none may be left open
                 if have_lsof
                     @test n_tcp == count_tcp()
                 end
@@ -653,7 +650,7 @@ end
 
     @testset "threaded uploads" begin
         script = joinpath(@__DIR__, "threaded_uploads.jl")
-        cmd = `$(Base.julia_cmd()) --threads=4 --project=$(Base.active_project()) $script`
+        cmd = `$(julia_cmd()) --threads=4 $script`
         output = Pipe()
         proc = run(pipeline(cmd, stdout=output, stderr=output), wait=false)
         close(output.in)
@@ -707,6 +704,7 @@ end
                 @test_throws ArgumentError download(url, devnull, timeout = 0)
                 @test_throws RequestError download(url, devnull, timeout = 1)
                 @test_throws RequestError download(url, devnull, timeout = 0.5)
+                @test_throws RequestError download(url, devnull, timeout = 1e-4)
                 @test download(url, devnull, timeout = 100) == devnull
                 @test download(url, devnull, timeout = Inf) == devnull
             end
@@ -715,6 +713,7 @@ end
                 @test_throws ArgumentError request(url, timeout = 0)
                 @test_throws RequestError request(url, timeout = 1)
                 @test_throws RequestError request(url, timeout = 0.5)
+                @test_throws RequestError request(url, timeout = 1e-4)
                 @test request(url, timeout = 100) isa Response
                 @test request(url, timeout = Inf) isa Response
             end
@@ -723,6 +722,12 @@ end
                 @test request(url, throw = false, timeout = 0.5) isa RequestError
                 @test request(url, throw = false, timeout = 100) isa Response
                 @test request(url, throw = false, timeout = Inf) isa Response
+            end
+            @testset "out of range" begin
+                # libcurl rejects some of these when given in seconds
+                for timeout in (1e16, typemax(Clong) ÷ 1000 + 1, Float64(typemax(Clong)))
+                    @test Curl.set_timeout(Curl.Easy(), timeout) == Curl.CURLE_OK
+                end
             end
         end
 
@@ -736,6 +741,7 @@ end
             timedwait(()->istaskdone(download_task), 5.0)
             @test istaskdone(download_task)
             @test download_task.result isa RequestError
+            @test download_task.result.code == Curl.CURLE_ABORTED_BY_CALLBACK
 
             interrupt = Base.Event()
             url = "$server/put"
@@ -747,6 +753,7 @@ end
             timedwait(()->istaskdone(download_task), 5.0)
             @test istaskdone(download_task)
             @test download_task.result isa RequestError
+            @test download_task.result.code == Curl.CURLE_ABORTED_BY_CALLBACK
 
             # uploads to a server that doesn't read: the upload task waits for
             # input, or for libcurl to take the data it has
@@ -771,11 +778,47 @@ end
                     @test !istaskdone(request_task)
                     notify(interrupt)
                     @test timedwait(() -> istaskdone(request_task), 10) === :ok
-                    istaskdone(request_task) && @test fetch(request_task) isa RequestError
+                    istaskdone(request_task) &&
+                        @test fetch(request_task).code == Curl.CURLE_ABORTED_BY_CALLBACK
                 end
             finally
                 close(listener)
                 foreach(close, clients)
+            end
+        end
+
+        @testset "interrupt event is left alone" begin
+            @testset "reused by sequential requests" begin
+                ev = Base.Event()
+                for _ in 1:2
+                    @test request("$server/get"; output=IOBuffer(), interrupt=ev).status == 200
+                end
+                @test !ev.set
+                # no waiter is left behind on an event that is never set
+                @test isempty(ev.notify.waitq)
+            end
+            @testset "shared by concurrent requests" begin
+                ev = Base.Event()
+                slow = @async request("$server/delay/10"; output=IOBuffer(), interrupt=ev,
+                                      throw=false)
+                sleep(0.5)
+                @test request("$server/get"; output=IOBuffer(), interrupt=ev).status == 200
+                sleep(0.5)
+                @test !istaskdone(slow)
+                notify(ev)
+                @test timedwait(() -> istaskdone(slow), 10) == :ok
+                @test fetch(slow) isa RequestError
+            end
+            @testset "autoreset" begin
+                ev = Base.Event(true)
+                @test request("$server/get"; output=IOBuffer(), interrupt=ev).status == 200
+                slow = @async request("$server/delay/2"; output=IOBuffer(), interrupt=ev, throw=false)
+                sleep(0.5)
+                notify(ev)
+                @test fetch(slow) isa RequestError
+                # the signal was taken by the request it interrupted
+                @test !ev.set
+                @test request("$server/get"; output=IOBuffer(), interrupt=ev).status == 200
             end
         end
 
@@ -1085,7 +1128,7 @@ end
             for outer url in urls
                 resp = request(url; downloader, throw=false)
                 @test resp isa Response
-                @test resp.status == 200
+                resp isa Response && @test resp.status == 200
             end
             # default easy hook
             Downloads.EASY_HOOK[] = easy_hook
@@ -1093,7 +1136,7 @@ end
             for outer url in urls
                 resp = request(url, throw=false)
                 @test resp isa Response
-                @test resp.status == 200
+                resp isa Response && @test resp.status == 200
             end
             Downloads.DOWNLOADER[] = nothing
             Downloads.EASY_HOOK[] = nothing
@@ -1105,7 +1148,7 @@ end
         @testset "SSL no verify override" for url in urls
             resp = request(url, throw=false)
             @test resp isa Response
-            @test resp.status == 200
+            resp isa Response && @test resp.status == 200
         end
         delete!(ENV, "JULIA_SSL_NO_VERIFY_HOSTS")
     end
@@ -1115,12 +1158,12 @@ end
         # secure verified host request
         resp = request(url, throw=false, downloader=Downloader())
         @test resp isa Response
-        @test resp.status == 200
+        resp isa Response && @test resp.status == 200
         # insecure unverified host request
         ENV["JULIA_SSL_NO_VERIFY_HOSTS"] = "**"
         resp = request(url, throw=false, downloader=Downloader())
         @test resp isa Response
-        @test resp.status == 200
+        resp isa Response && @test resp.status == 200
     end
 
     if save_env !== nothing
@@ -1131,7 +1174,10 @@ end
 
     @__MODULE__() == Main && @testset "ftp download" begin
         url = "ftp://ftp.gnu.org/gnu/auctex/auctex-13.3.tar.gz"
-        file = Downloads.download(url)
+        # ftp.gnu.org now and then times out or refuses a CI runner's data connection
+        # ("425 Security: Bad IP connecting" when it arrives from another NAT address)
+        file = retry(Downloads.download; delays = [5, 15],
+                     check = (_, err) -> err isa RequestError)(url)
         @test isfile(file)
         @test filesize(file) == 1695608
         head = String(read!(open(file), Vector{UInt8}(undef, 16)))
@@ -1170,6 +1216,24 @@ end
             end
         end
         Curl.done!(easy)
+    end
+
+    @testset "grace period after an idle timer request" begin
+        # libcurl 8.22 can set or clear its timer during the grace period, e.g. for a
+        # connection that is still shutting down; the multi must still be closed
+        for timeout in (50, -1)
+            dl = Downloader(grace=1)
+            @test request("$server/get"; output=IOBuffer(), downloader=dl).status == 200
+            multi = dl.multi
+            lock(multi.lock) do
+                grace = multi.timer
+                @test multi.handle != C_NULL && isempty(multi.easies) && grace !== nothing
+                multi.timeout = timeout
+                Curl.apply_timeout!(multi)
+                @test multi.timer !== nothing && multi.timer !== grace
+            end
+            @test timedwait(() -> @lock(multi.lock, multi.handle == C_NULL), 10) == :ok
+        end
     end
 
     @testset "unwatchable socket" begin
@@ -1230,6 +1294,41 @@ end
             how, err = nested[]
             @test how == (throw ? :thrown : :returned)
             @test err isa RequestError && err.code == Curl.CURLE_RECURSIVE_API_CALL
+        end
+        # With every connect permit in use, the nested request must not wait for one:
+        # the transfers holding them would give them back under the lock the callback
+        # holds. The test takes 15 permits and the outer request the last one.
+        for same in (true, false)
+            outer_dl = Downloader()
+            nested_dl = same ? outer_dl : Downloader()
+            full = Ref(false)
+            nested = Ref{Any}(nothing)
+            debug = (type, message) -> if nested[] === nothing
+                full[] = Curl.CONNECT_SEMAPHORE.curr_cnt == 16
+                nested[] = request("$server/get"; downloader=nested_dl, throw=false)
+            end
+            foreach(_ -> Base.acquire(Curl.CONNECT_SEMAPHORE), 1:15)
+            outer = try
+                task = Base.CoreLogging.with_logger(Test.TestLogger()) do
+                    @async request("$server/get"; output=IOBuffer(), downloader=outer_dl, debug)
+                end
+                @test timedwait(() -> istaskdone(task), 30) == :ok
+                task
+            finally
+                foreach(_ -> Base.release(Curl.CONNECT_SEMAPHORE), 1:15)
+            end
+            # without the fix, releasing the permits ends the deadlock
+            @test timedwait(() -> istaskdone(outer), 30) == :ok
+            istaskdone(outer) || continue
+            @test full[]
+            @test fetch(outer).status == 200
+            if same
+                @test nested[] isa RequestError &&
+                    nested[].code == Curl.CURLE_RECURSIVE_API_CALL
+            else
+                @test nested[] isa Response && nested[].status == 200
+            end
+            @test isempty(outer_dl.multi.easies)
         end
         @test isempty(dl.multi.easies)
         @test timedwait(() -> Curl.CONNECT_SEMAPHORE.curr_cnt == 0, 10) == :ok
@@ -1372,8 +1471,66 @@ end
         wait(held)
         exit()
         """
-        cmd = `$(Base.julia_cmd()) --project=$(Base.active_project()) -e $script`
+        cmd = `$(julia_cmd()) -e $script`
         @test readchomp(cmd) == "handle alive"
+    end
+
+    @testset "download while precompiling" begin
+        # Neither Downloads' own precompile workload nor a package that downloads at
+        # precompile time may leave something open that holds up the precompile process
+        # (Julia 1.10 waits for open timers) or breaks loading the package image (#224).
+        mktempdir() do dir
+            mkdir(joinpath(dir, "Downloads"))
+            for file in ("src", "Project.toml")
+                cp(joinpath(pkgdir(Downloads), file), joinpath(dir, "Downloads", file))
+            end
+            name = "DownloadsAtPrecompile"
+            mkpath(joinpath(dir, name, "src"))
+            write(joinpath(dir, name, "Project.toml"), """
+                name = "$name"
+                uuid = "0c0b4b8e-38a5-4f63-a4c8-2c1a1fe7a224"
+
+                [deps]
+                Downloads = "$(Base.PkgId(Downloads).uuid)"
+                """)
+            write(joinpath(dir, name, "src", "$name.jl"), """
+                module $name
+                using Downloads
+                const DATA = read(Downloads.download("file://" * @__FILE__), String)
+                # computed while precompiling, which must not keep the multi open
+                const CLOSED = let downloader = Downloader()
+                    Downloads.download("file://" * @__FILE__; downloader)
+                    multi = downloader.multi
+                    multi.handle == C_NULL && multi.timer === nothing
+                end
+                # used after loading, and closed at exit or by the finalizer
+                const D = Downloader(grace=Inf)
+                const E = Downloader(grace=Inf)
+                end
+                """)
+            script = """
+                atexit(() -> print(" ", $name.D.multi.handle == C_NULL))
+                using $name
+                for downloader in ($name.D, $name.E)
+                    $name.Downloads.download("file://" * pathof($name); downloader)
+                end
+                opened = $name.D.multi.handle != C_NULL && $name.E.multi.handle != C_NULL
+                finalize($name.E.multi)
+                print(occursin("module", $name.DATA) && $name.CLOSED && opened &&
+                      $name.E.multi.handle == C_NULL)
+                """
+            sep = Sys.iswindows() ? ';' : ':'
+            cmd = `$(Base.julia_cmd()) --startup-file=no --compiled-modules=yes -e $script`
+            cmd = addenv(cmd,
+                         "JULIA_LOAD_PATH" => join([dir, "@stdlib"], sep),
+                         "JULIA_DEPOT_PATH" => join([joinpath(dir, "depot"); DEPOT_PATH], sep))
+            output = IOBuffer()
+            proc = run(pipeline(ignorestatus(cmd), stdout=output, stderr=output))
+            output = String(take!(output))
+            @test success(proc)
+            @test endswith(output, "true true")
+            @test !occursin(r"waiting for"i, output)
+        end
     end
 
     @testset "Input body size" begin

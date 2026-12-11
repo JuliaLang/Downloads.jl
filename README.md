@@ -132,9 +132,19 @@ object no matter what the status code of the response is. If there is an error
 with getting a response at all, then a `RequestError` is thrown or returned.
 
 If the `interrupt` keyword argument is provided, it must be a `Base.Event` object.
-If the event is triggered while the request is in progress, the request will be
-cancelled and an error will be thrown. This can be used to interrupt a long
-running request, for example if the user wants to cancel a download.
+If the transfer is still active when `request` handles the event, it cancels the
+transfer, closes the input, and throws a `RequestError` (or returns it, if `throw`
+is false). Once the transfer has ended, the event has no effect, even while output
+is still being written. The input is otherwise left open, also when the server
+replies before the upload has finished. `request` never triggers or resets the
+event, so concurrent requests can share it, and later requests can reuse it until
+it is triggered. An autoreset `Base.Event(true)` wakes only one waiting request,
+whose transfer may already have ended.
+
+On Julia 1.15 and later, cancelling the scope in which `request` runs (which is
+what a `^C` in the REPL does) cancels an active transfer, and after cleaning up
+`request` throws a `CancellationRequest`, even if `throw` is false. Requests
+outside that scope can keep using the same downloader.
 
 ### default_downloader!
 
