@@ -347,15 +347,13 @@ object no matter what the status code of the response is. If there is an error
 with getting a response at all, then a `RequestError` is thrown or returned.
 
 If the `interrupt` keyword argument is provided, it must be a `Base.Event` object.
-If the event is triggered while the transfer is still active, the transfer is
-cancelled, the input is closed, and a `RequestError` is thrown (or returned, if
-`throw` is false). Once the transfer has ended, the event has no effect, even
-while output is still being written. This can be used to interrupt a long
-running request, for example if the user wants to cancel a download. An input
-stream is otherwise left open, also when the server replies before the upload
-has finished. `request` never triggers the event itself, so one event can be
-reused, and shared by concurrent requests: triggering it interrupts those that
-are active. An autoreset `Base.Event(true)` wakes only one waiting request,
+If the transfer is still active when `request` handles the event, it cancels the
+transfer, closes the input, and throws a `RequestError` (or returns it, if `throw`
+is false). Once the transfer has ended, the event has no effect, even while output
+is still being written. The input is otherwise left open, also when the server
+replies before the upload has finished. `request` never triggers or resets the
+event, so concurrent requests can share it, and later requests can reuse it until
+it is triggered. An autoreset `Base.Event(true)` wakes only one waiting request,
 whose transfer may already have ended.
 
 On Julia 1.15 and later, cancelling the scope in which `request` runs (which is
@@ -542,10 +540,10 @@ function perform_request!(
                     release!(interrupt_wait)
                     join_task(interrupt_task)
                 end
-                # eof(input) can wait indefinitely on an open stream. If it
-                # returns later, upload_data sees that the request has ended
-                # before reading anything or touching the handle, so only wait
-                # once the input was closed.
+                # eof(input) can wait indefinitely on an open stream, so don't
+                # wait for the uploader while it is in eof, unless the interrupt
+                # closed the input. If eof returns later, upload_data sees that the request
+                # has ended before reading anything or touching the handle.
                 if uploader !== nothing &&
                         (closed[] || !@lock(downloader.multi.lock, easy.reading))
                     join_task(uploader)
