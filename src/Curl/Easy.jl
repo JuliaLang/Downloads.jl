@@ -460,9 +460,10 @@ function upload_data(easy::Easy, input::IO)
     end
 end
 
-# libcurl can't pause file:// transfers. Before 8.10 (seen with 8.7.1), a paused
-# HTTP/2 stream keeps receiving data while other streams use the connection, until
-# libcurl's 64 MiB pause buffer overflows, which fails the whole connection.
+# libcurl can't pause file:// transfers. On 8.7.1 (not 8.6), a paused HTTP/2 stream
+# keeps receiving while other streams use the connection, until libcurl's 64 MiB pause
+# buffer overflows and fails the whole connection. 8.10 changed the receive window of
+# paused streams; 8.8 and 8.9 are untested.
 function pausable(easy::Easy)
     get_protocol(easy) == "file" && return false
     LIBCURL_VERSION_NUM[] >= 0x080a00 && return true
@@ -476,8 +477,8 @@ end
 function download_data(easy::Easy, output::IO)
     multi = easy.multi::Multi
     while true
-        # deciding under the channel's lock pairs with write_callback's decision to
-        # pause, so that a pause is seen once one more chunk has been taken
+        # decide under the channel's lock, as write_callback does, so that the queue
+        # can't drain without the writer seeing a pause
         buf, resume = @lock easy.output begin
             next = iterate(easy.output)
             next === nothing && return

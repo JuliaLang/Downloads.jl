@@ -86,9 +86,9 @@ end
 
 # adding & removing easy handles
 
-# Returns the CURLMcode. On failure, finish! ends the request with a CURLcode.
+# Returns the CURLMcode. A failed add ends the request with `request_code(code)`, except
+# for an easy that is already attached, whose request is left alone.
 function add_handle(multi::Multi, easy::Easy)
-    # an easy can only be on one multi; leave it and its request alone
     easy.attached && return CURLM_ADDED_ALREADY
     # not under the lock: permits are released under it
     connect_semaphore_acquire(easy)
