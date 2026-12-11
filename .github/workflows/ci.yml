@@ -17,11 +17,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # The Julia versions that ship this branch. There are no release-1.11 nightlies,
+        # so 1.11 is tested with its latest release.
         version:
-          - '1.6'
-          - '1.10'
-          - '1' # automatically expands to the latest stable 1.x release of Julia.
-          - 'nightly'
+          - '1.10-nightly'
+          - '1.11'
         os:
           - ubuntu-latest
           - macos-latest # Apple Silicon
@@ -37,9 +37,6 @@ jobs:
           # 32-bit builds of Julia are not available on Intel macOS
           - os: macos-26-intel
             word-size: 32
-          # Julia 1.6 does not have native builds for Apple Silicon macOS
-          - os: macos-latest
-            version: '1.6'
     steps:
       - uses: actions/checkout@v7
         with:
