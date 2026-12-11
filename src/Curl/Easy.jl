@@ -11,6 +11,10 @@ mutable struct Easy
     errbuf   :: Vector{UInt8}
     debug    :: Union{Function,Nothing}
     consem   :: Bool
+    multi    :: Any # the Multi this handle was added to (Multi is defined below)
+    finished :: Bool
+    attached :: Bool
+    reading  :: Bool # upload_data is in eof(input)
 end
 
 const EMPTY_BYTE_VECTOR = UInt8[]
@@ -29,6 +33,10 @@ function Easy()
         zeros(UInt8, CURL_ERROR_SIZE),
         nothing,
         false,
+        nothing,
+        false,
+        false,
+        false,
     )
     finalizer(done!, easy)
     add_callbacks(easy)
@@ -38,10 +46,14 @@ end
 
 function done!(easy::Easy)
     connect_semaphore_release(easy)
+    # after a failed removal libcurl may still use this handle; a later successful
+    # removal makes it safe to free
+    easy.attached && return
     easy.handle == C_NULL && return
     curl_easy_cleanup(easy.handle)
     curl_slist_free_all(easy.req_hdrs)
     easy.handle = C_NULL
+    easy.multi = nothing # don't keep the multi alive through a retained Easy
     return
 end
 
@@ -343,9 +355,14 @@ function prereq_callback(
     conn_remote_port :: Cint,
     conn_local_port  :: Cint,
 )::Cint
-    easy = unsafe_pointer_to_objref(easy_p)::Easy
-    connect_semaphore_release(easy)
-    return 0
+    try
+        easy = unsafe_pointer_to_objref(easy_p)::Easy
+        connect_semaphore_release(easy)
+        return 0 # CURL_PREREQFUNC_OK
+    catch err
+        @async @error("prereq_callback: unexpected error", err=err, maxlog=1_000)
+        return 1 # CURL_PREREQFUNC_ABORT
+    end
 end
 
 function header_callback(
@@ -366,20 +383,65 @@ function header_callback(
     end
 end
 
+# End the request: record `code` if given, close the output and progress
+# channels and wake upload_data if it waits on `ready`. Only the first call has
+# an effect. Called with the multi's lock held; makes no libcurl calls, so it
+# can run inside a libcurl callback.
+function finish!(easy::Easy, code::Union{CURLcode,Nothing} = nothing)
+    Base.assert_havelock((easy.multi::Multi).lock)
+    easy.finished && return
+    easy.finished = true
+    code === nothing || (easy.code = code)
+    easy.input = nothing
+    close(easy.output)
+    close(easy.progress)
+    notify(easy.ready)
+    return
+end
+
 # feed data to read_callback
 function upload_data(easy::Easy, input::IO)
-    while true
-        data = eof(input) ? nothing : readavailable(input)
-        easy.input === nothing && break
-        easy.input = data
-        curl_easy_pause(easy.handle, Curl.CURLPAUSE_CONT)
-        wait(easy.ready)
-        easy.input === nothing && break
-        if hasmethod(reset, (Base.Event,))
-            reset(easy.ready)
-        else
-            easy.ready = Threads.Event()
+    multi = easy.multi::Multi
+    # Once the request has ended, the input is its owner's business. Checking
+    # that must not be cancelled: the request may have returned already.
+    stop() = shielded() do
+        @lock multi.lock begin
+            easy.reading = false
+            easy.input === nothing
         end
+    end
+    while true
+        @lock multi.lock begin
+            easy.input === nothing && return
+            easy.reading = true
+        end
+        done = try
+            eof(input)
+        catch
+            stop() && return
+            rethrow()
+        end
+        # the request may have ended while eof waited: leave the data to the
+        # input's owner
+        stop() && return
+        data = done ? nothing : readavailable(input)
+        # Unpausing can run the multi's timer and socket callbacks. Resetting and
+        # publishing under the same lock as read_callback rules out stale wakeups.
+        # Waiting for the lock can be cancelled, but settling a failed multi must
+        # not be, since it ends every request on it.
+        published = @lock multi.lock shielded() do
+            easy.input === nothing && return false
+            reset(easy.ready)
+            easy.input = data
+            curl_easy_pause(easy.handle, Curl.CURLPAUSE_CONT)
+            # The unpause's CURLcode doesn't say whether the multi failed (8.22 also
+            # reports a callback abort for an allocation failure); socket_callback
+            # records its own failure in multi.dead.
+            settle!(multi, CURLM_OK)
+            return true
+        end
+        published || return
+        wait(easy.ready)
     end
 end
 

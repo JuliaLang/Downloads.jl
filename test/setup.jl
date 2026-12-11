@@ -1,5 +1,6 @@
 using Test
 using ArgTools
+using Sockets
 using Downloads
 using Downloads: download
 using Downloads.Curl
@@ -139,4 +140,92 @@ function content_disposition_url(pairs::Pair{Symbol,String}...)
         end
     end
     "$server/response-headers?content-disposition=" * url_escape(v)
+end
+
+# An upload source that only reaches EOF when closed, and counts the eof calls
+# in progress on it.
+mutable struct EndlessInput <: IO
+    buf::Base.BufferStream
+    reading::Int
+end
+function EndlessInput(data)
+    buf = Base.BufferStream()
+    write(buf, data)
+    return EndlessInput(buf, 0)
+end
+function Base.eof(io::EndlessInput)
+    io.reading += 1
+    try
+        return eof(io.buf)
+    finally
+        io.reading -= 1
+    end
+end
+Base.readavailable(io::EndlessInput) = readavailable(io.buf)
+Base.isopen(io::EndlessInput) = isopen(io.buf)
+Base.close(io::EndlessInput) = close(io.buf)
+
+# whether a request left data written to its input after it returned unread
+function input_left_alone(io::EndlessInput)
+    isopen(io) || return false
+    write(io.buf, "more")
+    left = timedwait(() -> io.reading == 0, 5) === :ok &&
+        bytesavailable(io.buf) == 4
+    close(io)
+    return left
+end
+
+# An output whose writes wait until the test releases them.
+mutable struct BlockingOutput <: IO
+    writing::Bool
+    release::Base.Event
+end
+BlockingOutput() = BlockingOutput(false, Base.Event())
+function Base.unsafe_write(io::BlockingOutput, p::Ptr{UInt8}, n::UInt)
+    io.writing = true
+    wait(io.release)
+    io.writing = false
+    return n
+end
+
+# Serve every connection by reading the request head and the start of the body
+# if there is one, then, once `ready()`, sending `response` and leaving the
+# connection open.
+function with_upload_server(f, response::String; ready::Function = () -> true)
+    listener = listen(Sockets.localhost, 0)
+    port = getsockname(listener)[2]
+    clients = TCPSocket[]
+    @async try
+        while true
+            client = accept(listener)
+            push!(clients, client)
+            @async try
+                head = readuntil(client, "\r\n\r\n")
+                if occursin(r"^expect:\s*100-continue"im, head)
+                    write(client, "HTTP/1.1 100 Continue\r\n\r\n")
+                end
+                occursin(r"^(transfer-encoding|content-length):"im, head) &&
+                    readavailable(client)
+                # not replying makes the request, and so the test, time out
+                timedwait(ready, 60) === :ok && write(client, response)
+            catch
+            end
+        end
+    catch
+    end
+    try
+        f("http://127.0.0.1:$port")
+    finally
+        close(listener)
+        foreach(close, clients)
+    end
+end
+
+# Run `f` in a task and give up on it after `timeout` seconds, so that a hang
+# fails the test instead of stalling the suite.
+function within(f, timeout::Real = 20)
+    task = @async f()
+    timedwait(() -> istaskdone(task), timeout) === :ok ||
+        error("timed out after $timeout seconds")
+    return fetch(task)
 end

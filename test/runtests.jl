@@ -1,5 +1,39 @@
 include("setup.jl")
 
+# Substitute an unopened descriptor once to reproduce #253 while the real socket stays
+# open but unwatched. Use a positive number: the deferred socket action reaches libcurl's
+# socket hash, which crashes on a negative descriptor in 8.22.
+const UNWATCHABLE_SOCKET_OF = Ref{Ptr{Cvoid}}(C_NULL)
+
+function failing_socket_callback(
+    easy_h    :: Ptr{Cvoid},
+    sock      :: Curl.curl_socket_t,
+    action    :: Cint,
+    multi_p   :: Ptr{Cvoid},
+    watcher_p :: Ptr{Cvoid},
+)::Cint
+    if easy_h == UNWATCHABLE_SOCKET_OF[] && action != Curl.CURL_POLL_REMOVE &&
+            watcher_p == C_NULL
+        UNWATCHABLE_SOCKET_OF[] = C_NULL
+        sock = Curl.curl_socket_t(typemax(Int16))
+    end
+    return Curl.socket_callback(easy_h, sock, action, multi_p, watcher_p)
+end
+
+# Socket callback that returns -1, as socket_callback does on an unexpected error, so
+# that libcurl gives up on the multi. It forwards CURL_POLL_REMOVE, so that the watchers
+# of the real callback still get closed.
+function failing_multi_socket_callback(
+    easy_h    :: Ptr{Cvoid},
+    sock      :: Curl.curl_socket_t,
+    action    :: Cint,
+    multi_p   :: Ptr{Cvoid},
+    watcher_p :: Ptr{Cvoid},
+)::Cint
+    action == Curl.CURL_POLL_REMOVE || return -1
+    return Curl.socket_callback(easy_h, sock, action, multi_p, watcher_p)
+end
+
 expected_arg(arg) = arg
 @static if isdefined(ArgTools, :FileSpec)
     expected_arg(arg::ArgTools.FileSpec) = arg.path
@@ -9,6 +43,8 @@ end
     @testset "libcurl configuration" begin
         julia = "$(VERSION.major).$(VERSION.minor)"
         @test Curl.USER_AGENT == "curl/$(Curl.CURL_VERSION) julia/$julia"
+        @test Curl.LIBCURL_VERSION_NUM[] ==
+            unsafe_load(Curl.curl_version_info(Curl.CURLVERSION_NOW)).version_num
         if Curl.CURL_VERSION < v"8.15"
             @test Curl.SYSTEM_SSL == Sys.iswindows() | Sys.isapple()
         else
@@ -581,6 +617,55 @@ end
         end
     end
 
+    @testset "upload handoff" begin
+        # libcurl can ask for data before the upload task has any to give, and
+        # that request must not count as consuming the first piece of input
+        input = Base.BufferStream()
+        writer = @async begin
+            sleep(1)
+            write(input, "Hello, world!")
+            close(input)
+        end
+        resp, json = request_json("$server/put"; input, method="PUT")
+        wait(writer)
+        @test json["data"] == "Hello, world!"
+
+        # the same, deterministically, by calling the read callback by hand
+        Curl.with_handle(Curl.Easy()) do easy
+            easy.multi = Curl.Multi() # upload_data takes the lock of the easy's multi
+            buf = zeros(UInt8, 16)
+            read_callback() = GC.@preserve buf easy Curl.read_callback(
+                Ptr{Cchar}(pointer(buf)), Csize_t(1), Csize_t(length(buf)),
+                pointer_from_objref(easy))
+            @test read_callback() == Curl.CURL_READFUNC_PAUSE
+            upload = @async upload_data(easy, IOBuffer("abc"))
+            timedwait(() -> easy.input !== Curl.EMPTY_BYTE_VECTOR, 5)
+            @test easy.input == codeunits("abc")
+            @test read_callback() == 3
+            @test String(buf[1:3]) == "abc"
+            @test read_callback() == Curl.CURL_READFUNC_PAUSE
+            timedwait(() -> easy.input === nothing, 5)
+            @test read_callback() == 0
+            @test timedwait(() -> istaskdone(upload), 5) === :ok
+            istaskdone(upload) && wait(upload)
+        end
+    end
+
+    @testset "threaded uploads" begin
+        script = joinpath(@__DIR__, "threaded_uploads.jl")
+        cmd = `$(Base.julia_cmd()) --threads=4 --project=$(Base.active_project()) $script`
+        output = Pipe()
+        proc = run(pipeline(cmd, stdout=output, stderr=output), wait=false)
+        close(output.in)
+        log = @async read(output, String)
+        # a regression typically hangs the downloader; fail instead of stalling CI
+        exited = timedwait(() -> process_exited(proc), 120) === :ok
+        exited || kill(proc, Base.SIGKILL)
+        @test exited
+        @test success(proc)
+        @test first(fetch(log), 1000) == "ok\n"
+    end
+
     @testset "request API" begin
         @testset "basic request usage" begin
             for status in [200, 400, 404]
@@ -662,6 +747,286 @@ end
             timedwait(()->istaskdone(download_task), 5.0)
             @test istaskdone(download_task)
             @test download_task.result isa RequestError
+
+            # uploads to a server that doesn't read: the upload task waits for
+            # input, or for libcurl to take the data it has
+            listener = listen(Sockets.localhost, 0)
+            port = getsockname(listener)[2]
+            clients = TCPSocket[]
+            @async try
+                while true
+                    push!(clients, accept(listener))
+                end
+            catch
+            end
+            try
+                for body in (UInt8[], zeros(UInt8, 32 * 1024^2))
+                    input = Base.BufferStream()
+                    write(input, body)
+                    interrupt = Base.Event()
+                    nclients = length(clients)
+                    request_task = @async request("http://127.0.0.1:$port";
+                        method="PUT", input, interrupt, throw=false)
+                    @test timedwait(() -> length(clients) > nclients, 10) === :ok
+                    @test !istaskdone(request_task)
+                    notify(interrupt)
+                    @test timedwait(() -> istaskdone(request_task), 10) === :ok
+                    istaskdone(request_task) && @test fetch(request_task) isa RequestError
+                end
+            finally
+                close(listener)
+                foreach(close, clients)
+            end
+        end
+
+        @testset "failing output" begin
+            # when one of the request's tasks fails, the others are woken up
+            easy = Ref{Curl.Easy}()
+            downloader = Downloader()
+            downloader.easy_hook = (e, info) -> easy[] = e
+            output = IOBuffer()
+            close(output)
+            @test_throws TaskFailedException request("$server/drip"; output, downloader,
+                progress = (_...) -> nothing)
+            @test !isopen(easy[].output)
+            @test !isopen(easy[].progress)
+        end
+
+        @testset "failing task during upload" begin
+            # an incomplete chunked reply, sent while the upload waits for input,
+            # keeps the transfer going
+            chunk = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n"
+            input = EndlessInput("abc")
+            with_upload_server(chunk, ready = () -> input.reading > 0) do url
+                # when one of the request's tasks fails, the request ends and
+                # stops reading its input
+                output = IOBuffer()
+                close(output)
+                err = within() do
+                    try
+                        request(url; method="PUT", input, output)
+                    catch err
+                        err
+                    end
+                end
+                @test err isa TaskFailedException
+                @test input_left_alone(input)
+
+                input = EndlessInput("abc")
+                failure = ErrorException("progress callback failed")
+                err = within() do
+                    try
+                        # fail while the upload task waits for more input
+                        progress = (_...) -> input.reading == 0 || throw(failure)
+                        request(url; method="PUT", input, output=IOBuffer(), progress)
+                    catch err
+                        err
+                    end
+                end
+                @test err isa TaskFailedException
+                @test err.task.exception === failure
+                @test input_left_alone(input)
+
+                # the request waits for a write in progress
+                input = EndlessInput("abc")
+                output = BlockingOutput()
+                thrown = Ref(false)
+                progress = function (_...)
+                    output.writing || return
+                    thrown[] = true
+                    throw(failure)
+                end
+                task = @async try
+                    request(url; method="PUT", input, output, progress, throw=false)
+                catch err
+                    err
+                end
+                @test timedwait(() -> thrown[], 20) === :ok
+                @test timedwait(() -> istaskdone(task), 1) === :timed_out
+                notify(output.release)
+                err = within(() -> fetch(task))
+                @test err isa TaskFailedException
+                @test err.task.exception === failure
+                @test input_left_alone(input)
+            end
+        end
+
+        @testset "reply before end of upload" begin
+            # libcurl 8.7.1 only ends a transfer with a paused upload on an early
+            # reply if the connection is not kept alive
+            reply = "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            input = EndlessInput("abc")
+            with_upload_server(reply, ready = () -> input.reading > 0) do url
+                response = within() do
+                    request(url; method="PUT", input, throw=false)
+                end
+                @test response isa Downloads.Response
+                @test response.status == 413
+                @test input_left_alone(input)
+
+                # also when the request could have been interrupted
+                input = EndlessInput("abc")
+                response = within() do
+                    request(url; method="PUT", input, throw=false, interrupt=Base.Event())
+                end
+                @test response.status == 413
+                @test input_left_alone(input)
+            end
+
+            # an interrupt after the transfer has ended has no effect, also
+            # while the output is still being written
+            reply = "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx"
+            with_upload_server(reply, ready = () -> input.reading > 0) do url
+                input = EndlessInput("abc")
+                output = BlockingOutput()
+                easy = Ref{Curl.Easy}()
+                downloader = Downloader()
+                downloader.easy_hook = (e, info) -> easy[] = e
+                interrupt = Base.Event()
+                task = @async request(url; method="PUT", input, output, interrupt,
+                    downloader, throw=false)
+                @test timedwait(() -> output.writing && easy[].finished, 20) === :ok
+                notify(interrupt)
+                sleep(0.1)
+                notify(output.release)
+                response = within(() -> fetch(task))
+                @test response isa Downloads.Response
+                @test response.status == 413
+                @test input_left_alone(input)
+            end
+        end
+
+        @testset "multi failure during upload" begin
+            # the multi fails while the upload waits for input that never ends
+            input = EndlessInput("abc")
+            with_upload_server("", ready = () -> false) do url
+                dl = Downloader()
+                task = @async request(url; method="PUT", input, downloader=dl, throw=false)
+                @test timedwait(() -> input.reading > 0, 10) === :ok
+                lock(dl.multi.lock) do
+                    Curl.setopt(dl.multi, Curl.CURLMOPT_SOCKETFUNCTION, @cfunction(
+                        failing_multi_socket_callback, Cint,
+                        (Ptr{Cvoid}, Curl.curl_socket_t, Cint, Ptr{Cvoid}, Ptr{Cvoid})))
+                end
+                Base.CoreLogging.with_logger(Test.TestLogger()) do
+                    # another transfer's socket reaches the failing callback
+                    other = @async request(url; downloader=dl, throw=false)
+                    response = within(() -> fetch(task))
+                    @test response isa RequestError
+                    @test response.code == Curl.CURLE_ABORTED_BY_CALLBACK
+                    @test within(() -> fetch(other)) isa RequestError
+                end
+                @test input_left_alone(input)
+            end
+        end
+
+        if VERSION >= v"1.15.0-DEV"
+            @testset "cancellation of the request's scope" begin
+                # how a `^C` arrives on Julia 1.15: the scope the request runs in
+                # is cancelled (using the function form of `with`, so that this
+                # file loads on older Julia)
+                in_scope(f, src) = Base.ScopedValues.with(f,
+                    Base.CANCEL_TOKEN => Base.CancellationToken(src))
+                released = Ref(false)
+                reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+                with_upload_server(reply, ready = () -> released[]) do url
+                    for interrupt in (nothing, Base.Event())
+                        released[] = false
+                        dl = Downloader()
+                        src = Base.CancellationTokenSource()
+                        # a request outside the cancelled scope, on the same
+                        # downloader, is not affected
+                        other = @async request(url; downloader = dl)
+                        cancelled = @async in_scope(src) do
+                            request(url; downloader = dl, interrupt)
+                        end
+                        @test timedwait(() -> length(dl.multi.easies) == 2, 10) === :ok
+                        Base.cancel!(src)
+                        @test timedwait(() -> istaskdone(cancelled), 10) === :ok
+                        @test cancelled.result isa Base.CancellationRequest
+                        # only the other request is still attached
+                        @test length(dl.multi.easies) == 1
+                        released[] = true
+                        @test within(() -> fetch(other)).status == 200
+                        @test isempty(dl.multi.easies)
+                        # and the downloader keeps working
+                        @test within(() -> request(url; downloader = dl)).status == 200
+                    end
+
+                    # cancellation outranks a failure of the request's tasks
+                    dl = Downloader()
+                    src = Base.CancellationTokenSource()
+                    gate = Base.Event()
+                    waiting = Ref(false)
+                    progress = function (dl_total, dl_now)
+                        dl_now == 2 || return
+                        waiting[] = true
+                        wait(gate)
+                    end
+                    cancelled = @async in_scope(src) do
+                        request(url; downloader = dl, output = IOBuffer(), progress)
+                    end
+                    # the transfer has ended, and teardown waits for the callback
+                    @test timedwait(() -> waiting[] && isempty(dl.multi.easies), 10) === :ok
+                    Base.cancel!(src)
+                    @test timedwait(() -> istaskdone(cancelled), 10) === :ok
+                    @test cancelled.result isa Base.CancellationRequest
+                end
+
+                # an upload waiting for input, with the multi's lock held by
+                # another task when the scope is cancelled
+                input = EndlessInput("abc")
+                with_upload_server("", ready = () -> false) do url
+                    dl = Downloader()
+                    src = Base.CancellationTokenSource()
+                    cancelled = @async in_scope(src) do
+                        request(url; method="PUT", input, downloader = dl)
+                    end
+                    @test timedwait(() -> input.reading > 0, 10) === :ok
+                    release = Base.Event()
+                    holder = @async lock(() -> wait(release), dl.multi.lock)
+                    @test timedwait(() -> islocked(dl.multi.lock), 10) === :ok
+                    Base.cancel!(src)
+                    # the request stays in teardown until the lock is released
+                    sleep(0.2)
+                    @test !istaskdone(cancelled)
+                    notify(release)
+                    @test timedwait(() -> istaskdone(cancelled), 10) === :ok
+                    @test cancelled.result isa Base.CancellationRequest
+                    wait(holder)
+                    @test isempty(dl.multi.easies)
+                    @test input_left_alone(input)
+                end
+
+                # resuming a streamed upload makes libcurl replace the socket's
+                # watcher from the request's task, and the watcher must not be
+                # cancelled with the request's scope
+                input = EndlessInput("")
+                log = mktemp() do path, io
+                    with_upload_server("", ready = () -> false) do url
+                        redirect_stderr(io) do
+                            src = Base.CancellationTokenSource()
+                            cancelled = @async in_scope(src) do
+                                request(url; method="PUT", input)
+                            end
+                            for _ in 1:5
+                                write(input.buf, rand(UInt8, 1000))
+                                sleep(0.2)
+                            end
+                            # the upload was resumed
+                            @test bytesavailable(input.buf) == 0
+                            Base.cancel!(src)
+                            @test timedwait(() -> istaskdone(cancelled), 10) === :ok
+                            @test cancelled.result isa Base.CancellationRequest
+                            sleep(0.5)
+                        end
+                    end
+                    close(io)
+                    read(path, String)
+                end
+                @test !occursin("CancellationRequest", log)
+                close(input)
+            end
         end
 
         @testset "progress" begin
@@ -777,6 +1142,238 @@ end
         dl = Downloader(grace=1)
         Downloads.download("$server/drip"; downloader=dl)
         Downloads.download("$server/drip"; downloader=dl)
+        @test timedwait(() -> dl.multi.handle == C_NULL, 10) == :ok
+        @test request("$server/get"; output=IOBuffer(), downloader=dl).status == 200
+    end
+
+    @testset "grace period with transfers" begin
+        dl = Downloader(grace=2)
+        easy = Curl.Easy()
+        @test request("$server/get"; output=IOBuffer(), downloader=dl).status == 200
+        multi = dl.multi
+        grace = multi.timer
+        @test grace !== nothing
+        # stand in for an add that didn't replace the grace timer
+        lock(multi.lock) do
+            Base.preserve_handle(multi)
+            push!(multi.easies, easy)
+        end
+        try
+            @test timedwait(() -> @lock(multi.lock, multi.timer !== grace), 5) == :ok
+            @test multi.handle != C_NULL
+        finally
+            lock(multi.lock) do
+                # closing the multi would already have dropped the stand-in
+                isempty(multi.easies) && return
+                empty!(multi.easies)
+                Base.unpreserve_handle(multi)
+            end
+        end
+        Curl.done!(easy)
+    end
+
+    @testset "unwatchable socket" begin
+        if Sys.iswindows()
+            @test_skip "uses POSIX file descriptors"
+        else
+            logger = Test.TestLogger()
+            dl = Downloader(grace=Inf)
+            lock(dl.multi.lock) do
+                Curl.init!(dl.multi)
+                Curl.setopt(dl.multi, Curl.CURLMOPT_SOCKETFUNCTION, @cfunction(
+                    failing_socket_callback, Cint,
+                    (Ptr{Cvoid}, Curl.curl_socket_t, Cint, Ptr{Cvoid}, Ptr{Cvoid})))
+            end
+            dl.easy_hook = (easy, info) -> if contains(info.url, "hide")
+                UNWATCHABLE_SOCKET_OF[] = easy.handle
+                Curl.setopt(easy, Curl.CURLOPT_FRESH_CONNECT, true)
+            end
+            Base.CoreLogging.with_logger(logger) do
+                sibling = @async request("$server/delay/2"; output=IOBuffer(), downloader=dl)
+                sleep(0.5)
+                @test !istaskdone(sibling)
+                hidden = @async request("$server/get?hide";
+                    output=IOBuffer(), downloader=dl, timeout=5, throw=false)
+                done = timedwait(() -> istaskdone(sibling) && istaskdone(hidden), 30)
+                @test done == :ok
+                if done == :ok
+                    @test fetch(sibling).status == 200
+                    @test fetch(hidden) isa Union{Response, RequestError}
+                end
+            end
+            @test UNWATCHABLE_SOCKET_OF[] == C_NULL
+            again = @async request("$server/get"; output=IOBuffer(), downloader=dl)
+            @test timedwait(() -> istaskdone(again), 30) == :ok
+            istaskdone(again) && @test fetch(again).status == 200
+            @test any(rec -> contains(string(rec.message), "cannot watch socket"), logger.logs)
+        end
+    end
+
+    @testset "request from a libcurl callback" begin
+        # libcurl refuses to add a handle from inside one of its callbacks
+        dl = Downloader()
+        for throw in (false, true)
+            nested = Ref{Any}(nothing)
+            debug = (type, message) -> if nested[] === nothing
+                nested[] = try
+                    :returned => request("$server/get"; output=IOBuffer(), downloader=dl, throw)
+                catch err
+                    :thrown => err
+                end
+            end
+            outer = Base.CoreLogging.with_logger(Test.TestLogger()) do
+                @async request("$server/get"; output=IOBuffer(), downloader=dl, debug)
+            end
+            @test timedwait(() -> istaskdone(outer), 30) == :ok
+            istaskdone(outer) || continue
+            @test fetch(outer).status == 200
+            how, err = nested[]
+            @test how == (throw ? :thrown : :returned)
+            @test err isa RequestError && err.code == Curl.CURLE_RECURSIVE_API_CALL
+        end
+        @test isempty(dl.multi.easies)
+        @test timedwait(() -> Curl.CONNECT_SEMAPHORE.curr_cnt == 0, 10) == :ok
+    end
+
+    @testset "handle bookkeeping" begin
+        logger = Test.TestLogger()
+        Base.CoreLogging.with_logger(logger) do
+            # a failed remove leaves the easy attached, so it must not be freed
+            multi, other = Curl.Multi(), Curl.Multi()
+            easy = Curl.Easy()
+            Curl.set_url(easy, "$server/delay/1")
+            @test Curl.add_handle(multi, easy) == Curl.CURLM_OK
+            lock(() -> Curl.init!(other), other.lock)
+            @test Curl.remove_handle(other, easy) == Curl.CURLM_BAD_EASY_HANDLE
+            @test easy.attached && easy in multi.easies && !easy.consem
+            # adding an attached easy elsewhere leaves it and its request alone
+            @test Curl.add_handle(other, easy) == Curl.CURLM_ADDED_ALREADY
+            @test easy.multi === multi && !easy.finished && isempty(other.easies)
+            # a failed add ends the request and gives the permit back
+            failed = Curl.Easy()
+            handle, failed.handle = failed.handle, C_NULL
+            @test Curl.add_handle(other, failed) == Curl.CURLM_BAD_EASY_HANDLE
+            @test failed.finished && failed.code == Curl.CURLE_FAILED_INIT && !failed.consem
+            @test isempty(other.easies)
+            failed.handle = handle
+            Curl.done!(failed)
+            Curl.done!(easy)
+            @test easy.handle != C_NULL
+            @test Curl.remove_handle(multi, easy) == Curl.CURLM_OK
+            @test !easy.attached && isempty(multi.easies)
+            Curl.done!(easy)
+            @test easy.handle == C_NULL
+
+            # closing the multi detaches its easies, including completed ones
+            easies = [Curl.Easy() for _ in 1:2]
+            for easy in easies
+                Curl.set_url(easy, "file://$(abspath(@__FILE__))")
+                @test Curl.add_handle(multi, easy) == Curl.CURLM_OK
+            end
+            @test timedwait(() -> all(e -> e.code != typemax(Curl.CURLcode), easies), 10) == :ok
+            lock(() -> Curl.done!(multi), multi.lock)
+            @test isempty(multi.easies)
+            for easy in easies
+                @test !easy.attached && !easy.consem
+                @test Curl.remove_handle(multi, easy) == Curl.CURLM_OK
+                # libcurl would refuse this if the easy still pointed at the old multi
+                @test Curl.add_handle(other, easy) == Curl.CURLM_OK
+                @test Curl.remove_handle(other, easy) == Curl.CURLM_OK
+                Curl.done!(easy)
+                @test easy.handle == C_NULL
+            end
+            Curl.done!(other)
+        end
+        @test timedwait(10) do
+            count(rec -> contains(string(rec.message), "curl_multi_remove_handle"),
+                logger.logs) == 1
+        end == :ok
+        @test timedwait(() -> Curl.CONNECT_SEMAPHORE.curr_cnt == 0, 10) == :ok
+    end
+
+    @testset "multi failure" begin
+        poison!(multi) = lock(multi.lock) do
+            Curl.init!(multi)
+            Curl.setopt(multi, Curl.CURLMOPT_SOCKETFUNCTION, @cfunction(
+                failing_multi_socket_callback, Cint,
+                (Ptr{Cvoid}, Curl.curl_socket_t, Cint, Ptr{Cvoid}, Ptr{Cvoid})))
+        end
+        aborted(r) = r isa RequestError && r.code == Curl.CURLE_ABORTED_BY_CALLBACK
+        function bounded(f, timeout = 30)
+            t = @async f()
+            timedwait(() -> istaskdone(t), timeout) == :ok ? fetch(t) : :timed_out
+        end
+        dl = Downloader()
+        # the poisoned request opens its own connection, so its socket reaches the callback
+        dl.easy_hook = (easy, info) -> contains(info.url, "poison") &&
+            Curl.setopt(easy, Curl.CURLOPT_FRESH_CONNECT, true)
+        logger = Test.TestLogger()
+        Base.CoreLogging.with_logger(logger) do
+            # requests in flight when the multi fails all end
+            bystanders = [@async request("$server/delay/2"; output=IOBuffer(),
+                downloader=dl, throw=false) for _ in 1:3]
+            @test timedwait(() -> length(dl.multi.easies) == 3, 10) == :ok
+            poison!(dl.multi)
+            poisoned = @async request("$server/get?poison"; output=IOBuffer(),
+                downloader=dl, throw=false)
+            tasks = [bystanders; poisoned]
+            @test timedwait(() -> all(istaskdone, tasks), 10) == :ok
+            # A bystander's socket can trigger teardown before the poisoned request is
+            # added. In that case the poisoned request runs on a fresh multi.
+            if all(istaskdone, tasks)
+                @test all(aborted ∘ fetch, bystanders)
+                @test fetch(poisoned) isa Union{Response, RequestError}
+            end
+            @test isempty(dl.multi.easies)
+
+            # repeated failures leave the Downloader usable and leak no connect permits
+            for _ in 1:20
+                poison!(dl.multi)
+                r = bounded(() -> request("$server/get?poison";
+                    output=IOBuffer(), downloader=dl, throw=false))
+                @test aborted(r)
+                r === :timed_out && break
+            end
+        end
+        # also when libcurl doesn't report the callback's -1 (socket_callback then records
+        # it in multi.dead); here the next libcurl call is a removal that succeeds
+        multi = Curl.Multi()
+        easies = [Curl.Easy() for _ in 1:2]
+        for easy in easies
+            Curl.set_url(easy, "$server/delay/2")
+            @test Curl.add_handle(multi, easy) == Curl.CURLM_OK
+        end
+        lock(multi.lock) do
+            multi.dead = true
+            Curl.cancel!(multi, easies[1])
+            @test easies[2].finished && easies[2].code == Curl.CURLE_ABORTED_BY_CALLBACK
+            @test multi.handle == C_NULL && !multi.dead && isempty(multi.easies)
+        end
+        foreach(Curl.done!, easies)
+
+        @test bounded(() -> request("$server/get"; output=IOBuffer(),
+            downloader=dl)) isa Response
+        @test bounded(() -> request("$server/get"; output=IOBuffer(),
+            downloader=Downloader())) isa Response
+        @test timedwait(() -> Curl.CONNECT_SEMAPHORE.curr_cnt == 0, 10) == :ok
+    end
+
+    @testset "exit waits for multi lock" begin
+        script = """
+        using Downloads, Downloads.Curl
+        multi = Downloads.Downloader().multi
+        held = Base.Event()
+        Threads.@spawn lock(multi.lock) do
+            Curl.init!(multi)
+            notify(held)
+            sleep(0.5)
+            multi.handle == C_NULL || Core.println("handle alive")
+        end
+        wait(held)
+        exit()
+        """
+        cmd = `$(Base.julia_cmd()) --project=$(Base.active_project()) -e $script`
+        @test readchomp(cmd) == "handle alive"
     end
 
     @testset "Input body size" begin
