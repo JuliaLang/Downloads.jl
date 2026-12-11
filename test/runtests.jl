@@ -741,6 +741,7 @@ end
             timedwait(()->istaskdone(download_task), 5.0)
             @test istaskdone(download_task)
             @test download_task.result isa RequestError
+            @test download_task.result.code == Curl.CURLE_ABORTED_BY_CALLBACK
 
             interrupt = Base.Event()
             url = "$server/put"
@@ -752,6 +753,7 @@ end
             timedwait(()->istaskdone(download_task), 5.0)
             @test istaskdone(download_task)
             @test download_task.result isa RequestError
+            @test download_task.result.code == Curl.CURLE_ABORTED_BY_CALLBACK
 
             # uploads to a server that doesn't read: the upload task waits for
             # input, or for libcurl to take the data it has
@@ -776,7 +778,8 @@ end
                     @test !istaskdone(request_task)
                     notify(interrupt)
                     @test timedwait(() -> istaskdone(request_task), 10) === :ok
-                    istaskdone(request_task) && @test fetch(request_task) isa RequestError
+                    istaskdone(request_task) &&
+                        @test fetch(request_task).code == Curl.CURLE_ABORTED_BY_CALLBACK
                 end
             finally
                 close(listener)
