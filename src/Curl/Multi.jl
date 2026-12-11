@@ -7,17 +7,22 @@ mutable struct Multi
     grace  :: UInt64
     dead   :: Bool # a callback returned -1, so libcurl gave up on this multi
 
-    function Multi(grace::Integer = typemax(UInt64))
-        multi = new(ReentrantLock(), C_NULL, nothing, nothing, Easy[], grace, false)
-        finalizer(done!, multi)
-        @lock MULTIS_LOCK push!(filter!(m -> m.value isa Multi, MULTIS), WeakRef(multi))
-        return multi
-    end
+    Multi(grace::Integer = typemax(UInt64)) =
+        new(ReentrantLock(), C_NULL, nothing, nothing, Easy[], grace, false)
 end
 
 function init!(multi::Multi)
     multi.handle != C_NULL && return
     curl_init()
+    # close the handle at exit or when collected; not set up in the constructor, which
+    # may have run while precompiling
+    @lock MULTIS_LOCK begin
+        filter!(m -> m.value isa Multi, MULTIS)
+        if !any(m -> m.value === multi, MULTIS)
+            push!(MULTIS, WeakRef(multi))
+            finalizer(done!, multi)
+        end
+    end
     multi.handle = curl_multi_init()
     add_callbacks(multi)
     set_defaults(multi)
