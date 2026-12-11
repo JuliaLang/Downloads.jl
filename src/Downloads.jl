@@ -461,7 +461,7 @@ function perform_request!(
                     @lock downloader.multi.lock begin
                         easy.finished && return
                         interrupted[] = true
-                        Curl.cancel!(downloader.multi, easy)
+                        Curl.cancel!(downloader.multi, easy, Curl.CURLE_ABORTED_BY_CALLBACK)
                     end
                 finally
                     if interrupted[]
