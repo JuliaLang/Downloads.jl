@@ -7,16 +7,21 @@ mutable struct Multi
     grace  :: UInt64
     dead   :: Bool # a callback returned -1, so libcurl gave up on this multi
 
-    function Multi(grace::Integer = typemax(UInt64))
-        multi = new(ReentrantLock(), C_NULL, nothing, nothing, Easy[], grace, false)
-        finalizer(done!, multi)
-        @lock MULTIS_LOCK push!(filter!(m -> m.value isa Multi, MULTIS), WeakRef(multi))
-        return multi
-    end
+    Multi(grace::Integer = typemax(UInt64)) =
+        new(ReentrantLock(), C_NULL, nothing, nothing, Easy[], grace, false)
 end
 
 function init!(multi::Multi)
     multi.handle != C_NULL && return
+    # close the handle at exit or when collected; not set up in the constructor, which
+    # may have run while precompiling
+    @lock MULTIS_LOCK begin
+        filter!(m -> m.value isa Multi, MULTIS)
+        if !any(m -> m.value === multi, MULTIS)
+            push!(MULTIS, WeakRef(multi))
+            finalizer(done!, multi)
+        end
+    end
     multi.handle = curl_multi_init()
     add_callbacks(multi)
     set_defaults(multi)
@@ -80,12 +85,11 @@ end
 
 # adding & removing easy handles
 
-# Returns the CURLMcode. On failure, finish! ends the request with a CURLcode.
+# Returns the CURLMcode. A failed add ends the request with `request_code(code)`, except
+# for an easy that is already attached, whose request is left alone.
 function add_handle(multi::Multi, easy::Easy)
-    # an easy can only be on one multi; leave it and its request alone
     easy.attached && return CURLM_ADDED_ALREADY
-    # Not under the lock: permits are released under it. A caller already inside a
-    # libcurl callback holds the lock, though, and can block here if all are in use.
+    # not under the lock: permits are released under it
     connect_semaphore_acquire(easy)
     lock(multi.lock) do
         # waiting for the lock can be cancelled, but once libcurl may have the
@@ -124,7 +128,7 @@ const BACKGROUND_TASKS_LOCK = Threads.SpinLock()
 function track_task(task::Task)
     # a package image can't hold tasks, and on Julia 1.10 it is written before the exit
     # hook runs
-    ccall(:jl_generating_output, Cint, ()) == 0 || return
+    generating_output() && return
     @lock BACKGROUND_TASKS_LOCK begin
         filter!(!istaskdone, BACKGROUND_TASKS)
         push!(BACKGROUND_TASKS, task)
@@ -177,33 +181,44 @@ function remove_handle(multi::Multi, easy::Easy)
             # with no transfers left, the next add will request a fresh timeout
             multi.timeout = nothing
             stoptimer!(multi)
-            if multi.grace <= 0
+            # no grace period while precompiling: Julia 1.10 waits for the timer before
+            # writing the package image (later versions run the exit hook first)
+            if multi.grace <= 0 || generating_output()
                 done!(multi)
-            elseif 0 < multi.grace < typemax(multi.grace)
-                multi.timer = start_timer(multi.grace/1000) do timer
-                    lock(multi.lock) do
-                        multi.timer === timer || return
-                        multi.timer = nothing
-                        # an add replaces this timer with the timeout libcurl requests;
-                        # should that request be missing, drive the new transfers
-                        isempty(multi.easies) ? done!(multi) : do_multi(multi)
-                    end
-                end
+            else
+                start_grace!(multi)
             end
         end
         return code
     end
 end
 
-# End the request and detach its handle, in one critical section so that no callback
-# for it runs in between. Safe to call again: if the removal fails, the easy stays
-# attached and a later call retries it.
-function cancel!(multi::Multi, easy::Easy)
+# Close the idle multi after the grace period. libcurl can still request timers for
+# connections it shuts down, which replace this one; they re-arm it when done.
+function start_grace!(multi::Multi)
+    Base.assert_havelock(multi.lock)
+    multi.handle != C_NULL && 0 < multi.grace < typemax(multi.grace) || return
+    multi.timer = start_timer(multi.grace/1000) do timer
+        lock(multi.lock) do
+            multi.timer === timer || return
+            multi.timer = nothing
+            # an add replaces this timer with the timeout libcurl requests;
+            # should that request be missing, drive the new transfers
+            isempty(multi.easies) ? done!(multi) : do_multi(multi)
+        end
+    end
+    return
+end
+
+# End the request, with `code` if given, and detach its handle, in one critical
+# section so that no callback for it runs in between. Safe to call again: if the
+# removal fails, the easy stays attached and a later call retries it.
+function cancel!(multi::Multi, easy::Easy, code::Union{CURLcode,Nothing} = nothing)
     lock(multi.lock) do
         try
             remove_handle(multi, easy)
         finally
-            finish!(easy)
+            finish!(easy, code)
         end
     end
 end
@@ -299,12 +314,16 @@ function apply_timeout!(multi::Multi)
     timeout === nothing && return
     multi.timeout = nothing
     stoptimer!(multi)
-    timeout >= 0 || return
+    if timeout < 0
+        isempty(multi.easies) && start_grace!(multi)
+        return
+    end
     multi.timer = start_timer(timeout/1000) do timer
         lock(multi.lock) do
             multi.timer === timer || return
             multi.timer = nothing
             do_multi(multi)
+            multi.timer === nothing && isempty(multi.easies) && start_grace!(multi)
         end
     end
     return

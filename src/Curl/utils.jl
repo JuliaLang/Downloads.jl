@@ -19,6 +19,9 @@ end
 
 # basic C stuff
 
+# true while precompiling or building a sysimage
+generating_output() = ccall(:jl_generating_output, Cint, ()) != 0
+
 puts(s::Union{String,SubString{String}}) = ccall(:puts, Cint, (Ptr{Cchar},), s)
 
 jl_malloc(n::Integer) = ccall(:jl_malloc, Ptr{Cvoid}, (Csize_t,), n)
