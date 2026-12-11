@@ -1599,17 +1599,18 @@ end
         for first_use in ("Curl.Easy()", "Curl.init!(Curl.Multi())")
             script = """
             using Downloads, Downloads.Curl
-            # the bundled libcurl (macOS system frameworks load their own)
-            curl_loaded() = any(Base.Libc.Libdl.dllist()) do path
+            # a libcurl bundled with Julia (macOS system frameworks load their own, and
+            # Julia may be built with the system's)
+            bundled_curl() = any(Base.Libc.Libdl.dllist()) do path
                 startswith(path, dirname(Sys.BINDIR)) && contains(path, "libcurl")
             end
             initialized() = Curl.CURL_STATE.version_info != C_NULL
             # Julia 1.14 made the stdlib JLLs lazy libraries; before, LibCURL_jll loads
             # libcurl, and Julia 1.10 has Downloads in its system image
             @assert !initialized()
-            @assert !curl_loaded() || VERSION < v"1.14.0-DEV"
+            @assert !bundled_curl() || VERSION < v"1.14.0-DEV"
             $first_use
-            @assert initialized() && curl_loaded()
+            @assert initialized()
             @assert Curl.LIBCURL_VERSION_NUM[] ==
                 unsafe_load(Curl.curl_version_info(Curl.CURLVERSION_NOW)).version_num
             """
