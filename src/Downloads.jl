@@ -280,12 +280,12 @@ function download(
     method     :: Union{AbstractString, Nothing} = nothing,
     headers    :: Union{AbstractVector, AbstractDict} = Pair{String,String}[],
     timeout    :: Real = Inf,
-    progress   :: Union{Function, Nothing} = nothing,
+    progress   :: P = nothing,
     verbose    :: Bool = false,
-    debug      :: Union{Function, Nothing} = nothing,
+    debug      :: D = nothing,
     downloader :: Union{Downloader, Nothing} = nothing,
-    easy_hook  :: Union{Function, Nothing} = nothing,
-) :: ArgWrite
+    easy_hook  :: H = nothing,
+) :: ArgWrite where {P<:Union{Function, Nothing}, D<:Union{Function, Nothing}, H<:Union{Function, Nothing}}
     # only rename when output is originally empty
     try_rename = false
     if output === nothing
@@ -401,14 +401,14 @@ function request(
     method     :: Union{AbstractString, Nothing} = nothing,
     headers    :: Union{AbstractVector, AbstractDict} = Pair{String,String}[],
     timeout    :: Real = Inf,
-    progress   :: Union{Function, Nothing} = nothing,
+    progress   :: P = nothing,
     verbose    :: Bool = false,
-    debug      :: Union{Function, Nothing} = nothing,
+    debug      :: D = nothing,
     throw      :: Bool = true,
     downloader :: Union{Downloader, Nothing} = nothing,
     interrupt  :: Union{Nothing, Base.Event} = nothing,
-    easy_hook  :: Union{Function, Nothing} = nothing,
-) :: Union{Response, RequestError}
+    easy_hook  :: H = nothing,
+) :: Union{Response, RequestError} where {P<:Union{Function, Nothing}, D<:Union{Function, Nothing}, H<:Union{Function, Nothing}}
     if downloader === nothing
         @lock DOWNLOAD_LOCK begin
             downloader = DOWNLOADER[]
@@ -447,8 +447,9 @@ function request(
     return response[]
 end
 
-# The request itself. The streams and callbacks are not specialized on, so this is
-# compiled once rather than for every combination of them that callers pass.
+# The request itself. This is compiled for each combination of streams and callbacks that
+# callers pass, which `juliac --trim` needs to resolve the calls to them, so whatever does
+# not depend on their types belongs in `setup_request!` and `finish_request!`.
 function perform_request!(
     response    :: Ref{Union{Response, RequestError}},
     easy        :: Easy,
@@ -458,46 +459,24 @@ function perform_request!(
     method      :: Union{AbstractString, Nothing},
     headers     :: Union{AbstractVector, AbstractDict},
     timeout     :: Real,
-    progress    :: Union{Function, Nothing},
+    progress    :: P,
     verbose     :: Bool,
-    debug       :: Union{Function, Nothing},
+    debug       :: D,
     throw       :: Bool,
     downloader  :: Downloader,
     interrupt   :: Union{Nothing, Base.Event},
     have_input  :: Bool,
     have_output :: Bool,
     input_size  :: Union{Integer, Nothing},
-    request_hook :: Union{Function, Nothing},
-)
-    @nospecialize input output progress debug interrupt request_hook
-    # setup the request
-    set_url(easy, url)
-    set_timeout(easy, timeout)
-    set_verbose(easy, verbose)
+    request_hook :: H,
+) where {P, D, H}
+    setup_request!(easy, url, method, headers, timeout, verbose, have_input, have_output, input_size)
     set_debug(easy, debug)
-    add_headers(easy, headers)
-
-    # libcurl does not set the default header reliably so set it
-    # explicitly unless user has specified it, xref
-    # https://github.com/JuliaLang/Pkg.jl/pull/2357
-    if !any(kv -> lowercase(kv[1]) == "user-agent", headers)
-        Curl.add_header(easy, "User-Agent", Curl.USER_AGENT)
-    end
-
-    if have_input
-        enable_upload(easy)
-        if input_size !== nothing
-            set_upload_size(easy, input_size)
+    if have_input && applicable(seek, input, 0)
+        set_seeker(easy) do offset
+            seek(input, Int(offset))
         end
-        if applicable(seek, input, 0)
-            set_seeker(easy) do offset
-                seek(input, Int(offset))
-            end
-        end
-    else
-        set_body(easy, have_output && method != "HEAD")
     end
-    method !== nothing && set_method(easy, method)
     progress !== nothing && enable_progress(easy)
     set_ca_roots(downloader, easy)
     info = (url = url, method = method, headers = headers)
@@ -554,67 +533,48 @@ function perform_request!(
         end
     end
     uploader = have_input ? spawn(() -> upload_data(easy, input)) : nothing
-    try
-        # the writer ends once the transfer has ended and the output is drained
-        join_task(writer)
-    finally
-        # detach the handle before with_handle frees it, even if the multi lock
-        # is contended when the scope has been cancelled
-        Curl.shielded() do
-            try
-                # detaches the handle after completion, or ends the request if
-                # waiting was interrupted
-                Curl.cancel!(downloader.multi, easy)
-                join_task(writer)
-                join_task(reporter)
-            finally
-                if interrupt_wait !== nothing
-                    release!(interrupt_wait)
-                    join_task(interrupt_task)
-                end
-                # eof(input) can wait indefinitely on an open stream, so don't
-                # wait for the uploader while it is in eof, unless the interrupt
-                # closed the input. If eof returns later, upload_data sees that the request
-                # has ended before reading anything or touching the handle.
-                if uploader !== nothing &&
-                        (closed[] || !@lock(downloader.multi.lock, easy.reading))
-                    join_task(uploader)
-                end
-            end
-        end
-    end
-    # report scope cancellation before a failure of the tasks above
-    Curl.check_cancelled()
-    if failed[] === nothing && interrupt_task !== nothing && istaskfailed(interrupt_task)
-        failed[] = interrupt_task
-    end
-    failed[] === nothing || Base.throw(TaskFailedException(failed[]))
-
+    finish_request!(
+        easy, downloader, writer, reporter, uploader,
+        interrupt_wait, interrupt_task, closed, failed,
+    )
     set_response!(response, easy, url, throw)
 end
 
-# set the response or error for a completed transfer or a failed add, throwing if asked
-function set_response!(
-    response :: Ref{Union{Response, RequestError}},
-    easy     :: Easy,
-    url      :: AbstractString,
-    throw    :: Bool,
+# set the options that don't depend on the types of the streams and callbacks
+function setup_request!(
+    easy        :: Easy,
+    url         :: AbstractString,
+    method      :: Union{AbstractString, Nothing},
+    headers     :: Union{AbstractVector, AbstractDict},
+    timeout     :: Real,
+    verbose     :: Bool,
+    have_input  :: Bool,
+    have_output :: Bool,
+    input_size  :: Union{Integer, Nothing},
 )
-    response[] = Response(get_response_info(easy)...)
-    easy.code == Curl.CURLE_OK && return nothing
-    message = get_curl_errstr(easy)
-    if easy.code == typemax(Curl.CURLcode)
-        # uninitialized code, likely a protocol error
-        code = Int(0)
-    else
-        code = Int(easy.code)
-    end
-    response[] = RequestError(url, code, message, response[])
-    throw && Base.throw(response[])
-    return nothing
-end
+    set_url(easy, url)
+    set_timeout(easy, timeout)
+    set_verbose(easy, verbose)
+    add_headers(easy, headers)
 
-## helper functions ##
+    # libcurl does not set the default header reliably so set it
+    # explicitly unless user has specified it, xref
+    # https://github.com/JuliaLang/Pkg.jl/pull/2357
+    if !any(kv -> lowercase(kv[1]) == "user-agent", headers)
+        Curl.add_header(easy, "User-Agent", Curl.USER_AGENT)
+    end
+
+    if have_input
+        enable_upload(easy)
+        if input_size !== nothing
+            set_upload_size(easy, input_size)
+        end
+    else
+        set_body(easy, have_output && method != "HEAD")
+    end
+    method !== nothing && set_method(easy, method)
+    return
+end
 
 # A request's wait for the caller's interrupt event. `release!` ends it without setting
 # the event or taking a signal from another waiter, so that one event can serve many
@@ -677,6 +637,80 @@ else
         return
     end
 end
+
+# wait for the transfer and its tasks to end, and rethrow the first failure of a task
+function finish_request!(
+    easy           :: Easy,
+    downloader     :: Downloader,
+    writer         :: Task,
+    reporter       :: Union{Task, Nothing},
+    uploader       :: Union{Task, Nothing},
+    interrupt_wait :: Union{InterruptWait, Nothing},
+    interrupt_task :: Union{Task, Nothing},
+    closed         :: Base.RefValue{Bool},
+    failed         :: Base.RefValue{Union{Task, Nothing}},
+)
+    try
+        # the writer ends once the transfer has ended and the output is drained
+        join_task(writer)
+    finally
+        # detach the handle before with_handle frees it, even if the multi lock
+        # is contended when the scope has been cancelled
+        Curl.shielded() do
+            try
+                # detaches the handle after completion, or ends the request if
+                # waiting was interrupted
+                Curl.cancel!(downloader.multi, easy)
+                join_task(writer)
+                join_task(reporter)
+            finally
+                if interrupt_wait !== nothing
+                    release!(interrupt_wait)
+                    join_task(interrupt_task)
+                end
+                # eof(input) can wait indefinitely on an open stream, so don't
+                # wait for the uploader while it is in eof, unless the interrupt
+                # closed the input. If eof returns later, upload_data sees that the request
+                # has ended before reading anything or touching the handle.
+                if uploader !== nothing &&
+                        (closed[] || !@lock(downloader.multi.lock, easy.reading))
+                    join_task(uploader)
+                end
+            end
+        end
+    end
+    # report scope cancellation before a failure of the tasks above
+    Curl.check_cancelled()
+    task = failed[]
+    if task === nothing && interrupt_task !== nothing && istaskfailed(interrupt_task)
+        task = interrupt_task
+    end
+    task === nothing || throw(TaskFailedException(task))
+    return
+end
+
+# set the response or error for a completed transfer or a failed add, throwing if asked
+function set_response!(
+    response :: Ref{Union{Response, RequestError}},
+    easy     :: Easy,
+    url      :: AbstractString,
+    throw    :: Bool,
+)
+    response[] = Response(get_response_info(easy)...)
+    easy.code == Curl.CURLE_OK && return nothing
+    message = get_curl_errstr(easy)
+    if easy.code == typemax(Curl.CURLcode)
+        # uninitialized code, likely a protocol error
+        code = Int(0)
+    else
+        code = Int(easy.code)
+    end
+    response[] = RequestError(url, code, message, response[])
+    throw && Base.throw(response[])
+    return nothing
+end
+
+## helper functions ##
 
 # wait for `task` to finish, leaving its failure to the caller
 function join_task(task::Union{Task,Nothing})

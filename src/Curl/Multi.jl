@@ -150,8 +150,7 @@ function start_timer(cb, timeout::Real)
         try
             cb(timer)
         catch err
-            write(stderr, "Error in Timer:\n")
-            showerror(stderr, err, catch_backtrace())
+            @error("Error in Timer", exception=(err, catch_backtrace()))
         end
     end)
     task.sticky = current_task().sticky
