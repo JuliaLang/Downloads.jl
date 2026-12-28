@@ -195,6 +195,36 @@ end
         resp, json = request_json(redirect, input=IOBuffer(data))
         @test json["url"] == url
         @test json["data"] == data
+
+        # Consume the PUT body before returning 307 so libcurl must invoke seek_callback.
+        listener = listen(Sockets.localhost, 0)
+        local_url = "http://127.0.0.1:$(getsockname(listener)[2])"
+        received = String[]
+        server_task = @async begin
+            for (expected, status, extra) in (
+                ("PUT /", "307 Temporary Redirect", "Location: /retry\r\n"),
+                ("PUT /retry", "200 OK", ""),
+            )
+                client = accept(listener)
+                try
+                    headers = readuntil(client, "\r\n\r\n")
+                    @test startswith(headers, expected * " HTTP/")
+                    push!(received, String(read(client, sizeof(data))))
+                    write(client, "HTTP/1.1 $status\r\nConnection: close\r\n",
+                          extra, "Content-Length: 0\r\n\r\n")
+                finally
+                    close(client)
+                end
+            end
+        end
+        try
+            resp = request(local_url; input=IOBuffer(data), output=IOBuffer(), timeout=10)
+            @test resp isa Response && resp.status == 200
+        finally
+            close(listener)
+            wait(server_task)
+        end
+        @test received == [data, data]
     end
 
     @testset "redirected post" begin
@@ -435,6 +465,24 @@ end
         end
         @test any(events) do (type, msg)
             type == "HEADER IN" && contains(msg, r"^HTTP/[\d\.]+ 200 OK\s*$")
+        end
+
+        # Exercise @cfunction Ref{Base.RefValue{F}} with 0-byte singleton and isbits closures,
+        # plus clearing the callback with `nothing`.
+        singleton_debug(type::String, msg::String) = nothing
+        isbits_debug = let n = 1
+            (type::String, msg::String) -> n
+        end
+        @test isbitstype(typeof(singleton_debug)) && sizeof(singleton_debug) == 0
+        @test isbitstype(typeof(isbits_debug)) && sizeof(isbits_debug) > 0
+        file_url = "file://" * @__FILE__
+        @test request(file_url; output=IOBuffer(), debug=singleton_debug).status == 0
+        @test request(file_url; output=IOBuffer(), debug=isbits_debug).status == 0
+        Curl.with_handle(Curl.Easy()) do easy
+            Curl.set_debug(easy, singleton_debug)
+            @test easy.debug !== nothing
+            Curl.set_debug(easy, nothing)
+            @test easy.debug === nothing
         end
     end
 
@@ -1358,6 +1406,23 @@ end
         end
     end
 
+    @testset "timer error logging" begin
+        done = Base.Event()
+        @test_logs (:error, "Error in Timer") begin
+            Curl.start_timer(0.0) do _
+                try
+                    error("boom")
+                finally
+                    notify(done)
+                end
+            end
+            wait(done)
+            timedwait(5) do
+                all(istaskdone, @lock Curl.BACKGROUND_TASKS_LOCK copy(Curl.BACKGROUND_TASKS))
+            end
+        end
+    end
+
     @testset "unwatchable socket" begin
         if Sys.iswindows()
             @test_skip "uses POSIX file descriptors"
@@ -1688,6 +1753,118 @@ end
         @test Downloads.arg_read_size(devnull) == 0
         @test Downloads.content_length(["Accept"=>"*/*",]) === nothing
         @test Downloads.content_length(["Accept"=>"*/*", "Content-Length"=>"100"]) == 100
+    end
+
+    @testset "callback and stream specialization" begin
+        # Run in a fresh process so reflection or earlier tests don't add unspecialized
+        # specializations. Protects --trim compatibility across Downloads and Curl.
+        script = raw"""
+        using Downloads, Downloads.Curl
+
+        url = "file://" * pathof(Downloads)
+        progress(t, n) = nothing
+        debug(k, m) = nothing
+        hook(e) = nothing
+        function exercise(url::String)
+            d = Downloads.Downloader()
+            Downloads.download(url; downloader=d)
+            Downloads.download(url, IOBuffer(); downloader=d, progress, debug, easy_hook=hook)
+            Downloads.request(url; output=IOBuffer(), interrupt=Base.Event(), downloader=d,
+                              progress, debug, easy_hook=hook)
+            io = IOBuffer("abc")
+            seeker = offset -> seek(io, Int(offset))
+            Curl.with_handle(Curl.Easy()) do easy
+                Curl.set_seeker(seeker, easy)
+            end
+            return seeker
+        end
+        seeker = exercise(url)
+
+        function module_methods(mod)
+            ms = Set{Method}()
+            w = Base.get_world_counter()
+            for name in names(mod; all=true)
+                isdefined(mod, name) || continue
+                val = getfield(mod, name)
+                T = val isa Function ? typeof(val) : (val isa Type ? val : continue)
+                for match in Base._methods_by_ftype(Tuple{T, Vararg{Any}}, -1, w)
+                    m = match.method
+                    m.module === mod && push!(ms, m)
+                end
+            end
+            return ms
+        end
+
+        unspecialized = Any[]
+        for mod in (Downloads, Curl), m in module_methods(mod), mi in Base.specializations(m)
+            mi === nothing && continue
+            ps = Base.unwrap_unionall(mi.specTypes).parameters
+            if any(p -> p === Function || p === IO, ps[2:end])
+                push!(unspecialized, mi.specTypes)
+            end
+        end
+        isempty(unspecialized) || error("unspecialized callbacks/streams: $unspecialized")
+
+        function dynamic_calls(ci::Core.CodeInfo)
+            bad = Any[]
+            n = length(ci.code)
+            for (i, stmt) in enumerate(ci.code)
+                stmt isa Expr && stmt.head === :call || continue
+                ci.ssavaluetypes[i] === Union{} && continue
+                # Julia 1.10 leaves statements in throw blocks (before `unreachable`) unoptimized
+                in_throw = false
+                for j in (i + 1):n
+                    s = ci.code[j]
+                    if s isa Core.ReturnNode && !isdefined(s, :val)
+                        in_throw = true
+                        break
+                    elseif s isa Core.GotoNode || s isa Core.GotoIfNot || s isa Core.ReturnNode
+                        break
+                    end
+                end
+                in_throw && continue
+                c = stmt.args[1]
+                v = if isdefined(Core, :BindingPartition) && c isa Core.BindingPartition
+                    c.restriction
+                elseif c isa GlobalRef && isdefined(c.mod, c.name)
+                    getfield(c.mod, c.name)
+                elseif c isa QuoteNode
+                    c.value
+                else
+                    c
+                end
+                (v isa Core.Builtin || v isa Core.IntrinsicFunction) && continue
+                (v === Base.invokelatest || v === Base.CoreLogging.invokelatest) && continue
+                (v === Base.CoreLogging.handle_message ||
+                 v === Base.CoreLogging.shouldlog ||
+                 v === Base.CoreLogging.logging_error) && continue
+                push!(bad, stmt)
+            end
+            return bad
+        end
+
+        for (f, tt) in (
+            (Curl.status_ok, Tuple{String, Int}),
+            (Curl.seek_callback, Tuple{Base.RefValue{typeof(seeker)}, Curl.curl_off_t, Cint}),
+            (Curl.debug_callback, Tuple{Ptr{Cvoid}, Curl.curl_infotype, Ptr{Cchar}, Csize_t, Base.RefValue{typeof(debug)}}),
+        )
+            ci = first(code_typed(f, tt))[1]
+            bad = dynamic_calls(ci)
+            isempty(bad) || error("dynamic calls in $f$tt: $bad")
+        end
+
+        for fn in (Downloads.perform_request!, Downloads.finish_request!)
+            for m in methods(fn), mi in Base.specializations(m)
+                mi === nothing && continue
+                res = Base.code_typed_by_type(mi.specTypes)
+                isempty(res) && continue
+                bad = dynamic_calls(res[1][1])
+                isempty(bad) || error("dynamic calls in $(mi.specTypes): $bad")
+            end
+        end
+        """
+        cmd = `$(julia_cmd()) -e $script`
+        @test success(pipeline(cmd, stdout=stdout, stderr=stderr))
     end
 end
 

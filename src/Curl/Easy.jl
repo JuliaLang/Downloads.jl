@@ -2,14 +2,14 @@ mutable struct Easy
     handle   :: Ptr{Cvoid}
     input    :: Union{Vector{UInt8},Nothing}
     ready    :: Threads.Event
-    seeker   :: Union{Function,Nothing}
+    seeker   :: Any # CURLOPT_SEEKDATA, a `Ref` to the seeker
     output   :: Channel{Vector{UInt8}}
     progress :: Channel{NTuple{4,Int}}
     req_hdrs :: Ptr{curl_slist_t}
     res_hdrs :: Vector{String}
     code     :: CURLcode
     errbuf   :: Vector{UInt8}
-    debug    :: Union{Function,Nothing}
+    debug    :: Any # CURLOPT_DEBUGDATA, a `Ref` to the debug function
     consem   :: Bool
     multi    :: Any # the Multi this handle was added to (Multi is defined below)
     finished :: Bool
@@ -164,17 +164,16 @@ function set_verbose(easy::Easy, verbose::Bool)
     setopt(easy, CURLOPT_VERBOSE, verbose)
 end
 
-function set_debug(easy::Easy, debug::Function)
+function set_debug(easy::Easy, debug::F) where {F<:Function}
     hasmethod(debug, Tuple{String,String}) ||
         throw(ArgumentError("debug callback must take (::String, ::String)"))
-    easy.debug = debug
-    add_debug_callback(easy)
+    add_debug_callback(easy, debug)
     set_verbose(easy, true)
 end
 
 function set_debug(easy::Easy, debug::Nothing)
-    easy.debug = nothing
     remove_debug_callback(easy)
+    easy.debug = nothing
 end
 
 function set_body(easy::Easy, body::Bool)
@@ -186,9 +185,8 @@ function set_upload_size(easy::Easy, size::Integer)
     setopt(easy, opt, size)
 end
 
-function set_seeker(seeker::Function, easy::Easy)
-    add_seek_callback(easy)
-    easy.seeker = seeker
+function set_seeker(seeker::F, easy::Easy) where {F<:Function}
+    add_seek_callback(easy, seeker)
 end
 
 function set_timeout(easy::Easy, timeout::Real)
@@ -273,7 +271,7 @@ end
 status_2xx_ok(status::Integer) = 200 ≤ status < 300
 status_zero_ok(status::Integer) = status == 0
 
-const PROTOCOL_STATUS = Dict{String,Function}(
+const PROTOCOL_STATUS = Dict{String,Union{typeof(status_2xx_ok),typeof(status_zero_ok)}}(
     "dict"   => status_2xx_ok,
     "file"   => status_zero_ok,
     "ftp"    => status_2xx_ok,
@@ -527,7 +525,7 @@ function read_callback(
 end
 
 function seek_callback(
-    easy_p :: Ptr{Cvoid},
+    seeker :: Base.RefValue,
     offset :: curl_off_t,
     origin :: Cint,
 )::Cint
@@ -536,9 +534,7 @@ function seek_callback(
             @async @error("seek_callback: unsupported seek origin", origin, maxlog=1_000)
             return CURL_SEEKFUNC_CANTSEEK
         end
-        easy = unsafe_pointer_to_objref(easy_p)::Easy
-        easy.seeker === nothing && return CURL_SEEKFUNC_CANTSEEK
-        try easy.seeker(offset)
+        try seeker[](offset)
         catch err
             @async @error("seek_callback: seeker failed", err, maxlog=1_000)
             return CURL_SEEKFUNC_FAIL
@@ -605,13 +601,11 @@ function debug_callback(
     type   :: curl_infotype,
     data   :: Ptr{Cchar},
     size   :: Csize_t,
-    easy_p :: Ptr{Cvoid},
+    debug  :: Base.RefValue,
 )::Cint
     try
-        easy = unsafe_pointer_to_objref(easy_p)::Easy
-        @assert easy.handle == handle
         task_local_storage(IN_DEBUG_CALLBACK, true) do
-            easy.debug(info_type(type), unsafe_string(data, size))
+            debug[](info_type(type), unsafe_string(data, size))
         end
         return 0
     catch err
@@ -665,26 +659,28 @@ function add_upload_callback(easy::Easy)
     setopt(easy, CURLOPT_READDATA, easy_p)
 end
 
-function add_seek_callback(easy::Easy)
-    # pointer to easy object
-    easy_p = pointer_from_objref(easy)
+# The seek and debug callbacks are compiled for the function they call and get a typed
+# reference to it as their data, because `juliac --trim` can't compile a call to a
+# function of unknown type. The easy keeps the reference alive.
+
+function add_seek_callback(easy::Easy, seeker::F) where {F}
+    easy.seeker = seeker_ref = Ref(seeker)
 
     # set seek callback
     seek_cb = @cfunction(seek_callback,
-        Cint, (Ptr{Cvoid}, curl_off_t, Cint))
+        Cint, (Ref{Base.RefValue{F}}, curl_off_t, Cint))
     setopt(easy, CURLOPT_SEEKFUNCTION, seek_cb)
-    setopt(easy, CURLOPT_SEEKDATA, easy_p)
+    setopt(easy, CURLOPT_SEEKDATA, pointer_from_objref(seeker_ref))
 end
 
-function add_debug_callback(easy::Easy)
-    # pointer to easy object
-    easy_p = pointer_from_objref(easy)
+function add_debug_callback(easy::Easy, debug::F) where {F}
+    easy.debug = debug_ref = Ref(debug)
 
     # set debug callback
     debug_cb = @cfunction(debug_callback,
-        Cint, (Ptr{Cvoid}, curl_infotype, Ptr{Cchar}, Csize_t, Ptr{Cvoid}))
+        Cint, (Ptr{Cvoid}, curl_infotype, Ptr{Cchar}, Csize_t, Ref{Base.RefValue{F}}))
     setopt(easy, CURLOPT_DEBUGFUNCTION, debug_cb)
-    setopt(easy, CURLOPT_DEBUGDATA, easy_p)
+    setopt(easy, CURLOPT_DEBUGDATA, pointer_from_objref(debug_ref))
 end
 
 function remove_debug_callback(easy::Easy)

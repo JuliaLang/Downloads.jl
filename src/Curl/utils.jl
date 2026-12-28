@@ -4,11 +4,11 @@
 # these APIs fails loudly instead of disabling this.
 @static if VERSION >= v"1.15.0-DEV"
     # call `f()` with cancellation of the enclosing scope masked
-    shielded(f) = Base.ScopedValues.with(f, Base.CANCEL_TOKEN => nothing)
+    shielded(f::F) where {F} = Base.ScopedValues.with(f, Base.CANCEL_TOKEN => nothing)
     # throw a `CancellationRequest` if the enclosing scope has been cancelled
     check_cancelled() = Base.@cancel_check
 else
-    shielded(f) = f()
+    shielded(f::F) where {F} = f()
     check_cancelled() = nothing
 end
 
