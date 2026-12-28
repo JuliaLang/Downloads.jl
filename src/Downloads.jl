@@ -774,8 +774,10 @@ end
 # Precompile
 let
     d = Downloader()
-    f = mktemp()[1]
-    download("file://" * f; downloader=d)
+    url = "file://" * mktemp()[1]
+    download(url; downloader=d)
+    download(url, IOBuffer(); downloader=d)
+    request(url; output=IOBuffer(), interrupt=Base.Event(), downloader=d)
     precompile(Tuple{typeof(Downloads.download), String, String})
     precompile(Tuple{typeof(Downloads.Curl.status_2xx_ok), Int64})
 end
