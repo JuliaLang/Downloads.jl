@@ -132,6 +132,9 @@ options differ from the `download` function:
 - `progress` is a callback taking four integers for upload and download progress
 - `throw` controls whether to throw or return a `RequestError` on request error
 
+Errors from reading `input`, writing `output` or running `progress` can still be
+thrown when `throw=false`. Such errors can be wrapped in a `TaskFailedException`.
+
 Note that unlike `download` which throws an error if the requested URL could not
 be downloaded (indicated by non-2xx status code), `request` returns a `Response`
 object no matter what the status code of the response is. If there is an error
